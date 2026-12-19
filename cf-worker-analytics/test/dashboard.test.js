@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, test } from 'node:test';
 import vm from 'node:vm';
 import { dashboardPage } from '../src/dashboard/page.js';
 import worker from '../src/index.js';
+import dashboardWorker from '../src/dashboard-worker.js';
 import { _resetVerifyCacheForTests } from '../src/classifier/verify.js';
 import { ENDPOINT, ORIGIN, UA, installFetchMock, makeCtx, makeEnv, makeRequest, newId, pageView, resendOk } from './helpers.js';
 
@@ -152,5 +153,31 @@ describe('dashboard data', () => {
     const d = await (await call(env, dashRequest('/api/dashboard?days=365', { password: PASSWORD }))).json();
     assert.equal(d.days, 7);
     assert.equal(d.kpis.human_sessions, 0);
+  });
+});
+
+describe('standalone dashboard Worker (portfolio-visitor-dashboard)', () => {
+  const req = (path, password, method = 'GET') => {
+    const r = dashRequest(path, { password });
+    return new Request(r.url, { method, headers: r.headers });
+  };
+
+  test('serves the dashboard at / and /dashboard, and the API, behind the same auth', async () => {
+    const env = makeEnv({ DASHBOARD_PASSWORD: PASSWORD });
+    assert.equal((await dashboardWorker.fetch(req('/'), env)).status, 401);
+    const page = await dashboardWorker.fetch(req('/', PASSWORD), env);
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /<title>Portfolio engagement<\/title>/);
+    assert.equal((await dashboardWorker.fetch(req('/dashboard', PASSWORD), env)).status, 200);
+    const api = await dashboardWorker.fetch(req('/api/dashboard?days=30', PASSWORD), env);
+    assert.equal((await api.json()).days, 30);
+  });
+
+  test('does not accept tracking events or other routes', async () => {
+    const env = makeEnv({ DASHBOARD_PASSWORD: PASSWORD });
+    assert.equal((await dashboardWorker.fetch(req('/track', PASSWORD, 'POST'), env)).status, 405);
+    assert.equal((await dashboardWorker.fetch(req('/track', PASSWORD), env)).status, 404);
+    const health = await dashboardWorker.fetch(req('/health'), env);
+    assert.equal((await health.json()).service, 'portfolio-visitor-dashboard');
   });
 });
