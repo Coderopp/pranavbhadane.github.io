@@ -3,6 +3,8 @@
 // Routes
 //   POST    /track            Validated page events from analytics.js
 //   OPTIONS /track            CORS preflight (approved origins only)
+//   GET     /dashboard        Engagement dashboard (HTTP Basic, DASHBOARD_PASSWORD secret)
+//   GET     /api/dashboard    Dashboard JSON (?days=1|7|30|90), same auth
 //   GET     /health           Health check, no side effects
 //   GET     /robots.txt       Disallow everything (keeps crawlers off the endpoint)
 //   POST    /webhooks/resend  Resend delivery webhooks (only if RESEND_WEBHOOK_SECRET is set)
@@ -15,6 +17,9 @@ import { classifyRequest } from './classifier/index.js';
 import { parseUserAgent } from './classifier/useragent.js';
 import { cloudflareBotSignals } from './classifier/verify.js';
 import { emailConfigured, loadConfig, MAX_BODY_BYTES, VERSION } from './config.js';
+import { basicPassword, passwordMatches } from './dashboard/auth.js';
+import { dashboardData, RANGES } from './dashboard/data.js';
+import { dashboardPage } from './dashboard/page.js';
 import { corsHeaders, empty, isAllowedOrigin, json, text } from './http.js';
 import { decideNotification, dispatchImmediate, sendAndRecord } from './notify/policy.js';
 import { verifyWebhook } from './notify/resend.js';
@@ -59,6 +64,9 @@ export default {
         if (method === 'POST') return await handleTrack(request, env, ctx, cfg);
         if (method === 'OPTIONS') return handlePreflight(request, cfg);
       }
+      if ((path === '/dashboard' || path === '/api/dashboard') && (method === 'GET' || method === 'HEAD')) {
+        return await handleDashboard(request, env, cfg, path, url);
+      }
       if (path === '/health' && method === 'GET') {
         return json(200, { status: 'ok', version: VERSION, storage: Boolean(env.DB), email: emailConfigured(cfg) });
       }
@@ -80,6 +88,46 @@ export default {
     ctx.waitUntil(runScheduled(env, Date.now()));
   },
 };
+
+// -------------------------------------------------------------- dashboard
+
+const DASH_FAIL_LIMIT = 10; // failed sign-ins per IP per 15 min
+const DASH_FAIL_WINDOW_S = 15 * 60;
+
+async function handleDashboard(request, env, cfg, path, url) {
+  if (!cfg.dashboardPassword || !env.DB) return json(404, { error: 'not_found' });
+  const now = Date.now();
+  const ipHash = (await hashIp(request.headers.get('cf-connecting-ip'), cfg.ipHashSalt)) || 'no-ip';
+  if ((await storage.rateLimitCount(env.DB, 'dash_fail', ipHash, DASH_FAIL_WINDOW_S, now)) >= DASH_FAIL_LIMIT) {
+    return json(429, { error: 'too_many_attempts' }, { 'Retry-After': String(DASH_FAIL_WINDOW_S) });
+  }
+  const given = basicPassword(request);
+  if (!(await passwordMatches(given, cfg.dashboardPassword))) {
+    if (given !== null) {
+      await storage.rateLimitHit(env.DB, 'dash_fail', ipHash, DASH_FAIL_LIMIT, DASH_FAIL_WINDOW_S, now);
+      log('warn', 'dashboard_auth_failed', { ip_hash: ipHash });
+    }
+    return text(401, 'Sign in required.\n', { 'WWW-Authenticate': 'Basic realm="Portfolio dashboard", charset="UTF-8"' });
+  }
+
+  if (path === '/api/dashboard') {
+    const days = RANGES[url.searchParams.get('days')] || 7;
+    return json(200, await dashboardData(env.DB, { days, now }), { 'Referrer-Policy': 'no-referrer' });
+  }
+  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+  return new Response(request.method === 'HEAD' ? null : dashboardPage(nonce), {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Robots-Tag': 'noindex, nofollow',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+    },
+  });
+}
 
 // -------------------------------------------------------------- preflight
 

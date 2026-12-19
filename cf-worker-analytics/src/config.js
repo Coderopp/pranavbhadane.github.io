@@ -3,7 +3,7 @@
 
 import { CATEGORY, CONFIDENCE } from './classifier/categories.js';
 
-export const VERSION = '2.1.0';
+export const VERSION = '2.2.0';
 
 export const MAX_BODY_BYTES = 4096;
 
@@ -77,6 +77,7 @@ export function loadConfig(env = {}) {
     crawlerAlertCooldownMinutes: int(env.CRAWLER_ALERT_COOLDOWN_MINUTES, 60, 1, 10080),
     minHumanConfidence,
     humanNotifyTrigger,
+    dashboardPassword: env.DASHBOARD_PASSWORD || null,
     ipRetentionDays: int(env.IP_RETENTION_DAYS, 30, 0, 365),
     eventRetentionDays: int(env.EVENT_RETENTION_DAYS, 180, 1, 3650),
     verifyCrawlers: env.VERIFY_CRAWLERS !== 'false',

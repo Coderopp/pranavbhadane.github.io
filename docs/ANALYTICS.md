@@ -122,6 +122,7 @@ Cron 03:30 UTC (09:00 IST) ──► digest email + retention purge
 | `src/config.js` | Vars and secrets with defaults |
 | `src/classifier/` | **Separate classification module**: `signatures.js` (configurable database), `verify.js` (Cloudflare, IP ranges, FCrDNS, ASN), `useragent.js` (reported browser/OS/device), `index.js` (decision logic) |
 | `src/storage.js` | D1 queries |
+| `src/dashboard/` | `data.js` (read-only aggregation), `page.js` (HTML, CSS and JS), `auth.js` (Basic auth) |
 | `src/notify/` | `policy.js` (decision and flood control), `resend.js` (API client and webhook signatures), `templates.js` (emails) |
 | `migrations/0001_init.sql` | D1 schema |
 | `test/` | `node:test` suites (classifier, worker, client) |
@@ -198,6 +199,7 @@ Set non-secret **vars** in `wrangler.toml`. Set **secrets** with `wrangler secre
 | `NOTIFY_IP_COOLDOWN_MINUTES` | var | `5` (code default `30`) | At most one session email per IP in this window |
 | `CRAWLER_ALERT_COOLDOWN_MINUTES` | var | `60` | Per bot and page, if a crawler category is set to `immediate` |
 | `NOTIFY_MIN_HUMAN_CONFIDENCE` | var | `Low confidence` | Minimum confidence for an immediate session email |
+| `DASHBOARD_PASSWORD` | secret, optional | – | Enables `/dashboard` and `/api/dashboard` (HTTP Basic, any username). Unset: both return 404. |
 | `NOTIFY_HUMAN_TRIGGER` | var | `engaged` | `engaged`: email on a session's first real engagement. `page_view`: v2.0 behaviour, email on each new session's first page load. |
 | `NOTIFY_POLICY` | var (JSON) | humans `immediate`, all others `digest` | Per-category `immediate`, `digest` or `off` |
 | `IP_RETENTION_DAYS` | var | `30` | Full IPs are nulled after this. Hashes remain. |
@@ -259,6 +261,30 @@ cp .dev.vars.example .dev.vars
 npm run db:migrate:local
 npm run dev        # http://localhost:8787, accepts Origin https://coderopp.github.io and localhost
 ```
+
+### Dashboard (v2.2)
+
+`https://blog-analytics-worker.pranavbhadane279.workers.dev/dashboard` is an engagement-first dashboard served by this Worker from the same D1 database. It replaces the separate dashboard Worker.
+
+```bash
+openssl rand -base64 24 | tee /dev/stderr | npx wrangler secret put DASHBOARD_PASSWORD   # note the printed password
+npx wrangler deploy
+```
+
+Open the URL and sign in with any username and that password. The browser prompts once (HTTP Basic). Without `DASHBOARD_PASSWORD` the route returns 404. Ten failed sign-ins from one IP lock it out for 15 minutes. The page sends `no-store`, `noindex`, `frame-ancestors 'none'` and a nonce-based CSP. It makes no third-party requests, and inserts all data as text, never as HTML.
+
+| Section | What it answers |
+|---|---|
+| KPI tiles | Engaged visitors, resume/contact clicks, median active time of engaged sessions, human-candidate sessions (and how many carried a ref). Automated sessions filtered out, with their share. |
+| Engaged visitors | One card per engaged session, newest first: location with flag, network (ISP or **Cloud**), ref tag or referrer, tracked clicks (resume, email and LinkedIn are highlighted), active time, deepest scroll, page path, engagement trigger, device. |
+| Funnel | Loaded a page → passed automation checks → gave real input → engaged → resume/contact click, with conversion from the previous step |
+| Engagement by country | Engaged vs browsed sessions per country |
+| Where engagement comes from | Per city *and* network type. Cloud-network rows (Ashburn, Council Bluffs…) are flagged because they are usually VPNs or scanners, not people there. Median active time, refs and resume/contact clicks per row. |
+| Sessions per day (IST) | Engaged / browsed / automated per day, with a table view |
+| Ref tags, Pages | Which shared link produced which visits. Per-page views, input rate, average active time and scroll depth. |
+| Other sessions | Collapsed: recent non-engaged sessions, and automated traffic grouped by client and network |
+
+Ranges: 24 h, 7, 30 or 90 days (`/api/dashboard?days=…` returns the same data as JSON). Raw IPs and IP hashes are never returned.
 
 ### Upgrading from v2.0 to v2.1
 
