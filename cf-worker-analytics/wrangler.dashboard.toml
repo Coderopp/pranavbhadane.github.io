@@ -1,0 +1,21 @@
+# Standalone dashboard at https://portfolio-visitor-dashboard.pranavbhadane279.workers.dev
+# Deploy: npm run deploy:dashboard
+# Secrets for THIS Worker (set separately from the analytics Worker):
+#   npx wrangler secret put DASHBOARD_PASSWORD -c wrangler.dashboard.toml
+#   npx wrangler secret put IP_HASH_SALT -c wrangler.dashboard.toml   # any random string; keys the sign-in lockout
+name = "portfolio-visitor-dashboard"
+main = "src/dashboard-worker.js"
+compatibility_date = "2025-09-01"
+account_id = "a0ebaac6603921ccb1f99ca87d3b93f5"
+workers_dev = true
+
+[observability]
+enabled = true
+
+# Same database as blog-analytics-worker. The dashboard only reads analytics
+# tables; it writes only to rate_limits (failed sign-in counter).
+[[d1_databases]]
+binding = "DB"
+database_name = "portfolio-analytics"
+database_id = "317d8510-ff8b-429b-bf53-c3064f648e77"
+migrations_dir = "migrations"
