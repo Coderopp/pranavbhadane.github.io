@@ -8,7 +8,8 @@
     "dev": "wrangler dev --env dev",
     "db:migrate:local": "wrangler d1 migrations apply portfolio-analytics-dev --env dev --local",
     "db:migrate:remote": "wrangler d1 migrations apply portfolio-analytics --remote",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "deploy:dashboard": "wrangler deploy -c wrangler.dashboard.toml"
   },
   "devDependencies": {
     "better-sqlite3": "^11.10.0"

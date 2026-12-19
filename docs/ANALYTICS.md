@@ -264,12 +264,16 @@ npm run dev        # http://localhost:8787, accepts Origin https://coderopp.gith
 
 ### Dashboard (v2.2)
 
-`https://blog-analytics-worker.pranavbhadane279.workers.dev/dashboard` is an engagement-first dashboard served by this Worker from the same D1 database. It replaces the separate dashboard Worker.
+The engagement-first dashboard lives at **`https://portfolio-visitor-dashboard.pranavbhadane279.workers.dev`**. It's a dashboard-only Worker (`src/dashboard-worker.js`, `wrangler.dashboard.toml`) bound to the same D1 database. It accepts no tracking events and runs no cron. The analytics Worker serves the same page at `/dashboard` too, if you also give that Worker a `DASHBOARD_PASSWORD`.
 
 ```bash
-openssl rand -base64 24 | tee /dev/stderr | npx wrangler secret put DASHBOARD_PASSWORD   # note the printed password
-npx wrangler deploy
+cd cf-worker-analytics
+openssl rand -base64 24 | tee /dev/stderr | npx wrangler secret put DASHBOARD_PASSWORD -c wrangler.dashboard.toml   # note the printed password
+openssl rand -hex 32 | npx wrangler secret put IP_HASH_SALT -c wrangler.dashboard.toml
+npm run deploy:dashboard
 ```
+
+Deploying replaces whatever code the `portfolio-visitor-dashboard` Worker ran before. `npx wrangler rollback -c wrangler.dashboard.toml` restores it.
 
 Open the URL and sign in with any username and that password. The browser prompts once (HTTP Basic). Without `DASHBOARD_PASSWORD` the route returns 404. Ten failed sign-ins from one IP lock it out for 15 minutes. The page sends `no-store`, `noindex`, `frame-ancestors 'none'` and a nonce-based CSP. It makes no third-party requests, and inserts all data as text, never as HTML.
 
