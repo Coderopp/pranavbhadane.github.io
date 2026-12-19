@@ -102,6 +102,77 @@ The daily digest will include this session's full navigation path.
   return { subject, text };
 }
 
+const TRIGGER_LABEL = {
+  active_time: '10+ seconds of active reading (scrolling, pointer or keyboard)',
+  scroll: 'scrolled past half of the page',
+  click: 'clicked a tracked link (resume, contact, profile or case study)',
+};
+
+function parseJson(text, fallback) {
+  try {
+    return JSON.parse(text || '');
+  } catch {
+    return fallback;
+  }
+}
+
+function clickSummary(clicksJson) {
+  const clicks = parseJson(clicksJson, []);
+  if (!Array.isArray(clicks) || !clicks.length) return 'none yet';
+  return clicks.map((c) => `${oneLine(c.kind, 20)} (${oneLine(c.target, 80)})`).join(', ');
+}
+
+export function engagedSessionEmail({ event, session, classification, ua, server, cfBot, receivedAt }) {
+  const reported = describeReported(ua);
+  const ref = session?.ref ? oneLine(session.ref, 64) : null;
+  const subject = `Portfolio: Engaged Visitor${ref ? ` [ref=${ref}]` : ''} — ${oneLine(location(server), 60)}`;
+  const pages = parseJson(session?.pages_json, []);
+  const text = `A browser session on your portfolio is interacting with the page.
+
+It ran the page script, passed the automation checks, and then produced real
+input: ${TRIGGER_LABEL[event.trigger] || event.trigger}.
+It is still not verified as a human, and nothing here identifies who the
+visitor is, where they work, or why they visited.
+
+ATTRIBUTION
+${lines([
+    ['Ref tag', ref ? `${ref} (from the link you shared)` : 'none (untagged link, bookmark or search)'],
+    ['Referrer', session?.referrer ? `${session.referrer_domain} (${oneLine(session.referrer, 200)})` : 'None (direct, bookmark, or referrer stripped)'],
+    ['Landing page', session?.landing_page || event.page_path],
+    ['Returning browser', session?.is_returning === null || session?.is_returning === undefined ? 'Unknown' : session.is_returning ? 'Yes (browser-reported)' : 'No (browser-reported)'],
+  ])}
+
+ENGAGEMENT SO FAR (browser-reported)
+${lines([
+    ['Engaged on', event.page_path],
+    ['Trigger', event.trigger],
+    ['Active time on this page', formatDuration(event.active_ms)],
+    ['Scroll depth on this page', `${event.max_scroll_pct}%`],
+    ['Pages viewed', `${session?.page_views ?? 1}: ${pages.map((p) => oneLine(p, 80)).join(' → ') || event.page_path}`],
+    ['Tracked clicks', clickSummary(session?.clicks_json)],
+    ['Time', `${formatBoth(receivedAt)} (Worker receipt)`],
+  ])}
+
+BROWSER-REPORTED (unverified, can be spoofed)
+${lines([
+    ['Browser', reported.browser],
+    ['Operating system', reported.os],
+    ['Device category', reported.device],
+    ua.in_app && ['In-app browser', ua.in_app],
+  ])}
+
+SERVER-OBSERVED (Cloudflare)
+${serverSection(server, cfBot)}
+
+CLASSIFICATION (inferred)
+${classificationSection(classification)}
+
+Session ${event.session_id}. The daily digest will include its full path,
+scroll depth and every tracked click.
+`;
+  return { subject, text };
+}
+
 export function crawlerAlertEmail({ event, classification, server, cfBot, receivedAt, kind }) {
   const page = event?.page_path || '(analytics endpoint)';
   let subject;
@@ -143,8 +214,13 @@ function sessionBlock(s) {
     pages = [];
   }
   const span = s.first_client_ts && s.last_client_ts ? Date.parse(s.last_client_ts) - Date.parse(s.first_client_ts) : null;
-  return `- ${formatIst(s.first_seen_at)} · ${[s.city, s.country].filter(Boolean).join(', ') || 'Unknown location'} · ${s.confidence}
+  const engagement = s.engaged
+    ? `ENGAGED (${s.engage_trigger || 'unknown trigger'}) · Active time: ${formatDuration(s.total_active_ms)} · Max scroll: ${s.max_scroll_pct ?? 0}%`
+    : `Not engaged (no real input) · Max scroll: ${s.max_scroll_pct ?? 0}%`;
+  return `- ${s.engaged ? '★ ' : ''}${formatIst(s.first_seen_at)} · ${[s.city, s.country].filter(Boolean).join(', ') || 'Unknown location'} · ${s.confidence}${s.ref ? ` · ref=${oneLine(s.ref, 64)}` : ''}
     Path: ${pages.map((p) => oneLine(p, 80)).join(' → ')}${s.page_views > pages.length ? ` (+${s.page_views - pages.length} more)` : ''}
+    ${engagement}
+    Clicks: ${clickSummary(s.clicks_json)}
     Page views: ${s.page_views} · Event span: ${formatDuration(span)} · Foreground time (browser-reported): ${formatDuration(s.total_visible_ms)}
     Referrer: ${s.referrer_domain || 'none'} · Returning: ${s.is_returning === null ? 'unknown' : s.is_returning ? 'yes' : 'no'}
     ${s.browser} / ${s.os} / ${s.device} · Session ${s.session_id}${s.notified ? '' : ' · (no immediate email sent)'}`;
@@ -152,7 +228,8 @@ function sessionBlock(s) {
 
 export function digestEmail({ data, sinceIso, untilIso }) {
   const automatedCount = data.crawlers.reduce((a, r) => a + r.n, 0) + data.probes.reduce((a, r) => a + r.n, 0);
-  const subject = `Portfolio Analytics Digest — ${istDate(untilIso)} (${plural(data.sessions.length, 'browser session')} · ${plural(automatedCount, 'automated request')})`;
+  const engagedCount = data.sessions.filter((x) => x.engaged).length;
+  const subject = `Portfolio Analytics Digest — ${istDate(untilIso)} (${engagedCount} engaged · ${plural(data.sessions.length, 'browser session')} · ${plural(automatedCount, 'automated request')})`;
 
   const crawlerLines = data.crawlers.map(
     (r) =>
@@ -168,10 +245,11 @@ export function digestEmail({ data, sinceIso, untilIso }) {
   const text = `Portfolio analytics digest
 Window: ${formatBoth(sinceIso)}  →  ${formatBoth(untilIso)}
 
-HUMAN BROWSER CANDIDATE SESSIONS (${data.sessions.length})
-Sessions where the page script ran and no bot signature was found. Event span
-is the time between the first and last event; foreground time is how long the
-tab was visible. Neither is reading time.
+HUMAN BROWSER CANDIDATE SESSIONS (${data.sessions.length}, ${engagedCount} engaged)
+Sessions where the page script ran and no bot signature was found. ★ marks
+sessions with real input (pointer, touch, keys) plus 10 s of activity, half-page
+scroll or a tracked click; those are listed first. Active time counts only
+seconds with recent input. Foreground time is how long the tab was visible.
 ${data.sessions.length ? data.sessions.map(sessionBlock).join('\n') : '  none'}
 
 CRAWLER / AUTOMATED PAGE EVENTS (${data.crawlers.length} groups)

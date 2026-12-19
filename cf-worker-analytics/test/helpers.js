@@ -2,10 +2,16 @@
 // family D1 uses), a programmable global fetch mock, and request builders.
 
 import Database from 'better-sqlite3';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-const MIGRATION = readFileSync(fileURLToPath(new URL('../migrations/0001_init.sql', import.meta.url)), 'utf8');
+// Apply every migration in order, exactly as `wrangler d1 migrations apply` does.
+const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations/', import.meta.url));
+const MIGRATION = readdirSync(MIGRATIONS_DIR)
+  .filter((f) => f.endsWith('.sql'))
+  .sort()
+  .map((f) => readFileSync(MIGRATIONS_DIR + f, 'utf8'))
+  .join('\n');
 
 function toSqlite(v) {
   if (v === undefined) return null;
@@ -106,6 +112,9 @@ export function makeEnv(overrides = {}) {
     RESEND_API_KEY: 're_test_key',
     IP_HASH_SALT: 'test-salt',
     ALLOWED_ORIGINS: ORIGIN,
+    // Suites written for v2.0 alert on the first page_view. The v2.1 default
+    // ('engaged') is covered in engagement.test.js.
+    NOTIFY_HUMAN_TRIGGER: 'page_view',
     ...overrides,
   };
 }

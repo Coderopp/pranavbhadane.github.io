@@ -132,11 +132,49 @@ Every request gets `category`, `bot_name`, `operator`, `purpose`, `detection_met
 
 | Category | How it is assigned |
 |---|---|
-| Human browser candidate | Browser User-Agent **and** the page script ran **and** no bot signal. Confidence is Medium by default. It drops to Low on a missing Accept-Language, missing Sec-Fetch headers, a client-hint mismatch or a hosting-provider ASN. It rises to High only with a Cloudflare bot score of 80 or more. |
+| Human browser candidate | Browser User-Agent **and** the page script ran **and** no bot signal **and** the fingerprint is consistent (see §3a). Confidence is Medium by default. It drops to Low on a missing Accept-Language, missing Sec-Fetch headers, a client-hint mismatch, one fingerprint anomaly or a hosting-provider ASN. It rises to High only with a Cloudflare bot score of 80 or more. |
+| Automated agent (heuristic) | `Likely automated browser (cloud-hosted)`: hosting-provider ASN **plus** at least one fingerprint anomaly. `Likely automated browser (inconsistent fingerprint)`: two or more anomalies on any network. Confidence Medium. |
 | Social / Search / AI crawler, automated agent, scanner | Signature match. **Verified** if identity is confirmed, **High** if the UA matches but identity is unverified. |
 | Unknown | No signature and not a browser. Also any UA claiming a known crawler whose network origin does not match (`verification_status = failed`, flagged as possible spoofing). Also a browser UA hitting the endpoint directly. |
 
 Verification order: Cloudflare `botManagement.verifiedBot` (Bot Management plans only) → operator IP lists (Google, Bing, OpenAI, Perplexity) → forward-confirmed reverse DNS over DoH (Google, Bing, Apple, Yandex, Baidu, Amazon, Petal) → ASN (Meta AS32934). A failed lookup yields `unverified`, never `failed`.
+
+### 3a. Engagement and automation heuristics (v2.1)
+
+**Why.** On 2026-12-19 every "human browser candidate" alert came from Google Cloud (AS396982, Council Bluffs), Azure or AWS. The sessions ran real headless browsers, so the page script executed, but their fingerprints were impossible for real devices: an "iOS 12 Chrome 73" phone with a 1600×1200 screen, 800×600 headless-default screens, `Etc/Unknown` or `UTC` timezones, missing Accept-Language, a legacy `Edge/12.246` token glued onto Chrome 125, and four sessions from four IPs within two seconds. v2.0 only lowered their confidence and emailed each one. Those six sessions are now regression fixtures in `test/engagement.test.js`.
+
+**Fingerprint anomalies** (page_view only; `fingerprintAnomalies()` in `classifier/index.js`):
+
+| Signal | Meaning |
+|---|---|
+| `headless_default_screen` | 800×600 (or 1024×768 on desktop Linux), the default window of headless Chrome and Puppeteer |
+| `screen_device_mismatch` | A mobile User-Agent reporting a screen whose short side is over 600 CSS px |
+| `touch_device_mismatch` | A mobile or tablet User-Agent reporting `maxTouchPoints = 0` |
+| `timezone_unset_or_utc` | `Etc/Unknown`, `UTC` and similar. Soft: privacy modes report UTC, so this never decides alone. |
+| `obsolete_browser_version` | A Chromium build 3+ years behind the release calendar (Chromium auto-updates) |
+| `spoofed_legacy_edge_token` | `Edge/12–18.x` on a Chromium 80+ User-Agent, a stock scanner string |
+| `session_burst_same_asn=N` | N fresh sessions from one ASN within 10 s |
+| header negatives | Missing Accept-Language and client-hint mismatches also count. Missing Sec-Fetch headers lowers confidence but never decides. |
+
+A cloud IP alone still does **not** mark a visitor as automated (VPNs, corporate proxies, cloud desktops). It takes a cloud IP plus one anomaly, or two anomalies anywhere.
+
+**Engagement events** (sent by `analytics.js`):
+
+| Event | When | Fields |
+|---|---|---|
+| `engaged` | Once per page view, after real input (a trusted `pointerdown`, `pointermove`, `touchstart`, `keydown` or `wheel`) **and** one of: 10 s of active time, scrolling past 50% of the page, or a tracked link click | `active_ms`, `max_scroll_pct`, `trigger` (`active_time` / `scroll` / `click`) |
+| `link_click` | Trusted clicks on resume and other PDFs, `mailto:`, LinkedIn, GitHub, Calendly/cal.com, case studies and other outbound links (max 20 per page) | `link_kind`, `link_target` (host + path, or site path; never the query) |
+| `page_exit` | As before, plus engagement | `active_ms`, `max_scroll_pct`, `interacted` |
+
+*Active time* counts only seconds when the tab is visible and the last input was under 30 s ago. A page left open by a scanner accrues foreground time but zero active time. Synthetic events (`isTrusted === false`) are ignored.
+
+**Attribution.** Share links as `…/pranavbhadane.github.io/?ref=acme-recruiter` (letters, digits, `.`, `_`, `~`, `-`; max 64). `utm_source` also works. The tag is stored on the session (first ref wins) and remembered in that browser's `localStorage` for 90 days, so a return visit through a bookmark is still attributed. Use a different tag per recipient or channel.
+
+**Alerting.** With `NOTIFY_HUMAN_TRIGGER = engaged` (the default), a human candidate's page view goes to the digest only. The *first* `engaged` event of a session sends one email ("Portfolio: Engaged Visitor [ref=…]") with the ref, landing page, pages so far, scroll depth, active time and tracked clicks. Sessions exist only for page views classified as human candidates, so an engaged event from a session whose page view was classified as automated alerts no one. All existing flood controls (IP cooldown, hourly cap) still apply. Set `NOTIFY_HUMAN_TRIGGER = page_view` to restore v2.0 behaviour.
+
+**Digest.** Engaged sessions are listed first and marked ★, with ref, active time, max scroll and clicks. The subject leads with the engaged count.
+
+**Excluding yourself.** Open the site once with `?analytics=off` on each of your browsers. This is the existing opt-out and is remembered in `localStorage`.
 
 Rules the classifier enforces: no "verified human"; a hosting-provider IP is not proof of automation; a residential IP is not proof of a human; in-app browsers (Instagram, Facebook, LinkedIn) are not crawlers.
 
@@ -160,6 +198,7 @@ Set non-secret **vars** in `wrangler.toml`. Set **secrets** with `wrangler secre
 | `NOTIFY_IP_COOLDOWN_MINUTES` | var | `5` (code default `30`) | At most one session email per IP in this window |
 | `CRAWLER_ALERT_COOLDOWN_MINUTES` | var | `60` | Per bot and page, if a crawler category is set to `immediate` |
 | `NOTIFY_MIN_HUMAN_CONFIDENCE` | var | `Low confidence` | Minimum confidence for an immediate session email |
+| `NOTIFY_HUMAN_TRIGGER` | var | `engaged` | `engaged`: email on a session's first real engagement. `page_view`: v2.0 behaviour, email on each new session's first page load. |
 | `NOTIFY_POLICY` | var (JSON) | humans `immediate`, all others `digest` | Per-category `immediate`, `digest` or `off` |
 | `IP_RETENTION_DAYS` | var | `30` | Full IPs are nulled after this. Hashes remain. |
 | `EVENT_RETENTION_DAYS` | var | `180` | All rows are deleted after this |
@@ -221,11 +260,26 @@ npm run db:migrate:local
 npm run dev        # http://localhost:8787, accepts Origin https://coderopp.github.io and localhost
 ```
 
+### Upgrading from v2.0 to v2.1
+
+**Order matters: migrate and deploy the Worker first, then push the site.** The v2.0 Worker rejects the new fields (`ref`, `touch_points`) and event types, so a new `analytics.js` against an old Worker would lose page views. The v2.1 Worker accepts v2.0 clients unchanged.
+
+```bash
+cd cf-worker-analytics
+npm ci && npm test
+npm run db:migrate:remote        # applies 0002_engagement.sql (additive ALTER TABLEs)
+wrangler deploy
+curl -s https://blog-analytics-worker.pranavbhadane279.workers.dev/health   # "version":"2.1.0"
+# then merge/push the site change to analytics.js
+```
+
 ### Useful queries
 
 ```bash
 wrangler d1 execute portfolio-analytics --remote --command "SELECT first_seen_at, landing_page, page_views, pages_json, referrer_domain, city, country, confidence FROM sessions ORDER BY first_seen_at DESC LIMIT 20"
 wrangler d1 execute portfolio-analytics --remote --command "SELECT bot_name, verification_status, kind, COUNT(*) n FROM crawler_log GROUP BY 1,2,3 ORDER BY n DESC"
+wrangler d1 execute portfolio-analytics --remote --command "SELECT first_seen_at, ref, landing_page, engage_trigger, total_active_ms, max_scroll_pct, clicks_json, city FROM sessions WHERE engaged = 1 ORDER BY first_seen_at DESC LIMIT 20"
+wrangler d1 execute portfolio-analytics --remote --command "SELECT ref, COUNT(*) sessions, SUM(engaged) engaged FROM sessions WHERE ref IS NOT NULL GROUP BY ref ORDER BY sessions DESC"
 wrangler d1 execute portfolio-analytics --remote --command "SELECT created_at, kind, status, error, submitted_at, delivered_at FROM notifications ORDER BY created_at DESC LIMIT 20"
 ```
 
@@ -239,7 +293,7 @@ wrangler d1 execute portfolio-analytics --remote --command "SELECT created_at, k
 
 ## 7. Privacy
 
-- The script collects: page URL (campaign parameters only, no hash), path, the referrer's origin and path (no query), a random session ID, a "seen before" flag, screen size, timezone, language, `navigator.webdriver`, and foreground time. It collects no cookies, form data, persistent visitor ID or fingerprinting.
+- The script collects: page URL (campaign parameters only, no hash), path, the referrer's origin and path (no query), a random session ID, a "seen before" flag, a `ref` tag, screen size, timezone, language, touch-point count, `navigator.webdriver`, foreground time, active time, maximum scroll depth, whether any input occurred, and for tracked links the link type and destination host and path. It collects no cookies, form data, typed text, mouse coordinates, persistent visitor ID or fingerprint hash. Screen, timezone and touch points are used only to check consistency with the User-Agent.
 - **Opt out:** `?analytics=off` (persisted in `localStorage`; `?analytics=on` re-enables). Global Privacy Control and Do Not Track are honoured. Nothing is tracked outside `coderopp.github.io`.
 - IPs are kept for 30 days for abuse investigation, then nulled. Salted hashes and all other rows are deleted after 180 days. Both periods are configurable.
 - Consider adding a one-line privacy note to the site footer that mentions the opt-out link. Google Analytics, which is loaded separately, has its own consent implications.
@@ -253,3 +307,5 @@ wrangler d1 execute portfolio-analytics --remote --command "SELECT created_at, k
 - "Event span" and "foreground time" are estimates, not reading time. `page_exit` is best-effort: mobile browsers sometimes kill pages without firing it.
 - The cooldown and cap checks are check-then-insert. Under heavy concurrency, one extra email can slip through, which is acceptable at this scale.
 - A determined bot running a real browser with spoofed headers can still look like a human browser candidate. That is why the label is "candidate".
+- Engagement raises the bar but does not prove a human: automation that sends trusted input through the DevTools protocol and waits 10 s would pass. Link scanners and preview services do not do this today.
+- The fingerprint heuristics can misfire on unusual real setups, such as a phone browser in "desktop mode" or Tor Browser on a cloud VPN. Those sessions are still stored and appear in the digest under the automated section with their signals, so nothing is lost.

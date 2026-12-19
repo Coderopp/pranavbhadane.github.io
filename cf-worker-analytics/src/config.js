@@ -3,7 +3,7 @@
 
 import { CATEGORY, CONFIDENCE } from './classifier/categories.js';
 
-export const VERSION = '2.0.0';
+export const VERSION = '2.1.0';
 
 export const MAX_BODY_BYTES = 4096;
 
@@ -52,6 +52,12 @@ export function loadConfig(env = {}) {
     ? env.NOTIFY_MIN_HUMAN_CONFIDENCE
     : CONFIDENCE.LOW;
 
+  // 'engaged' (default): email when a session interacts. 'page_view': legacy,
+  // email on every new session's first page load.
+  let humanNotifyTrigger = 'engaged';
+  if (env.NOTIFY_HUMAN_TRIGGER === 'page_view' || env.NOTIFY_HUMAN_TRIGGER === 'engaged') humanNotifyTrigger = env.NOTIFY_HUMAN_TRIGGER;
+  else if (env.NOTIFY_HUMAN_TRIGGER) warnings.push(`NOTIFY_HUMAN_TRIGGER: ignored ${env.NOTIFY_HUMAN_TRIGGER}`);
+
   if (!env.IP_HASH_SALT) warnings.push('IP_HASH_SALT secret is not set; IP hashes are unsalted');
   if (!env.RESEND_API_KEY) warnings.push('RESEND_API_KEY secret is not set; email notifications disabled');
   if (!env.TO_EMAIL) warnings.push('TO_EMAIL var is not set; email notifications disabled');
@@ -70,6 +76,7 @@ export function loadConfig(env = {}) {
     notifyIpCooldownMinutes: int(env.NOTIFY_IP_COOLDOWN_MINUTES, 30, 0, 1440),
     crawlerAlertCooldownMinutes: int(env.CRAWLER_ALERT_COOLDOWN_MINUTES, 60, 1, 10080),
     minHumanConfidence,
+    humanNotifyTrigger,
     ipRetentionDays: int(env.IP_RETENTION_DAYS, 30, 0, 365),
     eventRetentionDays: int(env.EVENT_RETENTION_DAYS, 180, 1, 3650),
     verifyCrawlers: env.VERIFY_CRAWLERS !== 'false',

@@ -4,6 +4,7 @@
 // is turned on later, dedup reads must use the primary-session API.)
 
 const PAGE_SEQUENCE_CAP = 50;
+const CLICK_CAP = 20;
 const SESSION_DUPLICATE_WINDOW_MS = 2000;
 
 function sqlValue(v) {
@@ -63,9 +64,10 @@ export async function upsertSessionForView(db, s) {
          session_id, first_seen_at, last_seen_at, first_client_ts, last_client_ts,
          landing_page, last_page, last_view_client_ts, page_views, pages_json,
          referrer, referrer_domain, is_returning, confidence, browser, os, device,
-         country, region, city, ip_hash)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, json_array(?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         country, region, city, ip_hash, ref, asn)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, json_array(?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(session_id) DO UPDATE SET
+         ref = COALESCE(sessions.ref, excluded.ref),
          last_seen_at = excluded.last_seen_at,
          last_client_ts = MAX(sessions.last_client_ts, excluded.last_client_ts),
          last_page = excluded.last_page,
@@ -80,28 +82,101 @@ export async function upsertSessionForView(db, s) {
       s.session_id, s.received_at, s.received_at, s.client_ts, s.client_ts,
       s.page_path, s.page_path, s.client_ts, s.page_path,
       s.referrer, s.referrer_domain, sqlValue(s.returning), s.confidence, s.browser, s.os, s.device,
-      s.country, s.region, s.city, s.ip_hash
+      s.country, s.region, s.city, s.ip_hash, s.ref ?? null, s.asn ?? null
     )
     .first();
   return { isNew: session.page_views === 1, session };
 }
 
-/** Record foreground time reported by page_exit against its page_view. */
+// Fold per-view engagement (foreground, active time, scroll, interaction) into
+// the page_view row. Values only ever grow: events can arrive out of order.
+function viewEngagementStatement(db, e) {
+  return db
+    .prepare(
+      `UPDATE events SET
+         visible_ms = MAX(COALESCE(visible_ms, 0), COALESCE(?, 0)),
+         active_ms = MAX(COALESCE(active_ms, 0), COALESCE(?, 0)),
+         max_scroll_pct = MAX(COALESCE(max_scroll_pct, 0), COALESCE(?, 0)),
+         interacted = MAX(COALESCE(interacted, 0), ?)
+       WHERE event_id = ? AND session_id = ? AND event_type = 'page_view'`
+    )
+    .bind(e.visible_ms ?? null, e.active_ms ?? null, e.max_scroll_pct ?? null, e.interacted || e.event_type === 'engaged' ? 1 : 0, e.view_id, e.session_id);
+}
+
+function sessionRollupStatement(db, e) {
+  return db
+    .prepare(
+      `UPDATE sessions SET
+         last_seen_at = ?,
+         last_client_ts = MAX(last_client_ts, ?),
+         total_visible_ms = (SELECT COALESCE(SUM(visible_ms), 0) FROM events WHERE session_id = ? AND event_type = 'page_view'),
+         total_active_ms = (SELECT COALESCE(SUM(active_ms), 0) FROM events WHERE session_id = ? AND event_type = 'page_view'),
+         max_scroll_pct = (SELECT COALESCE(MAX(max_scroll_pct), 0) FROM events WHERE session_id = ? AND event_type = 'page_view')
+       WHERE session_id = ?`
+    )
+    .bind(e.received_at, e.client_ts, e.session_id, e.session_id, e.session_id, e.session_id);
+}
+
+/** Record foreground/active time and scroll depth reported by page_exit. */
 export async function applyPageExit(db, e) {
+  await db.batch([viewEngagementStatement(db, e), sessionRollupStatement(db, e)]);
+}
+
+/**
+ * Mark a human-candidate session as engaged. Sessions only exist for page
+ * views classified as human candidates, so an engaged event for a session
+ * whose page_view was classified as automated finds nothing and alerts nobody.
+ * @returns {Promise<{ session: object|null, firstEngagement: boolean }>}
+ */
+export async function applyEngagement(db, e) {
+  const before = await db.prepare('SELECT engaged FROM sessions WHERE session_id = ?').bind(e.session_id).first();
+  if (!before) return { session: null, firstEngagement: false };
   await db.batch([
-    db
-      .prepare("UPDATE events SET visible_ms = MAX(COALESCE(visible_ms, 0), ?) WHERE event_id = ? AND session_id = ? AND event_type = 'page_view'")
-      .bind(e.visible_ms, e.view_id, e.session_id),
+    viewEngagementStatement(db, e),
+    sessionRollupStatement(db, e),
     db
       .prepare(
-        `UPDATE sessions SET
-           last_seen_at = ?,
-           last_client_ts = MAX(last_client_ts, ?),
-           total_visible_ms = (SELECT COALESCE(SUM(visible_ms), 0) FROM events WHERE session_id = ? AND event_type = 'page_view')
+        `UPDATE sessions SET engaged = 1, engaged_at = COALESCE(engaged_at, ?), engage_trigger = COALESCE(engage_trigger, ?)
          WHERE session_id = ?`
       )
-      .bind(e.received_at, e.client_ts, e.session_id, e.session_id),
+      .bind(e.received_at, e.trigger, e.session_id),
   ]);
+  const session = await db.prepare('SELECT * FROM sessions WHERE session_id = ?').bind(e.session_id).first();
+  return { session, firstEngagement: !before.engaged };
+}
+
+/** Append a link click to the session (capped). Returns false if no session. */
+export async function applyLinkClick(db, e) {
+  const click = JSON.stringify({ kind: e.link_kind, target: e.link_target, page: e.page_path });
+  const res = await db
+    .prepare(
+      `UPDATE sessions SET
+         last_seen_at = ?,
+         clicks_json = CASE WHEN json_array_length(clicks_json) < ${CLICK_CAP}
+                            THEN json_insert(clicks_json, '$[#]', json(?))
+                            ELSE clicks_json END
+       WHERE session_id = ?`
+    )
+    .bind(e.received_at, click, e.session_id)
+    .run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+/**
+ * Distinct other sessions whose first page_view came from this ASN in the
+ * last `windowMs`. Several fresh sessions from one cloud network within
+ * seconds is how scanner fleets look; people rarely arrive that way.
+ */
+export async function countRecentSessionsFromAsn(db, { asn, sessionId, sinceIso }) {
+  if (!Number.isFinite(asn)) return 0;
+  const row = await db
+    .prepare(
+      `SELECT COUNT(DISTINCT session_id) AS n FROM events
+       WHERE asn = ? AND event_type = 'page_view' AND received_at >= ? AND session_id != ?`
+    )
+    .bind(asn, sinceIso, sessionId)
+    .first();
+  return row?.n ?? 0;
 }
 
 export async function markSessionNotified(db, sessionId) {
@@ -181,8 +256,9 @@ export async function digestData(db, sinceIso, untilIso) {
     db
       .prepare(
         `SELECT session_id, first_seen_at, last_seen_at, first_client_ts, last_client_ts, landing_page, page_views,
-                pages_json, total_visible_ms, referrer_domain, is_returning, confidence, browser, os, device, country, city, notified
-         FROM sessions WHERE last_seen_at >= ? AND last_seen_at < ? ORDER BY first_seen_at LIMIT 100`
+                pages_json, total_visible_ms, referrer_domain, is_returning, confidence, browser, os, device, country, city, notified,
+                ref, engaged, engaged_at, engage_trigger, total_active_ms, max_scroll_pct, clicks_json
+         FROM sessions WHERE last_seen_at >= ? AND last_seen_at < ? ORDER BY engaged DESC, first_seen_at LIMIT 100`
       )
       .bind(sinceIso, untilIso)
       .all(),

@@ -1,10 +1,20 @@
 /*
- * Portfolio analytics client (schema v2).
+ * Portfolio analytics client (schema v2, engagement extension v2.1).
  *
- * Sends one page_view per page load and one page_exit (foreground time) when
- * the page is hidden, to the Cloudflare Worker. Collects no form data, no
- * cookies and no fingerprinting attributes. Tracking failures are swallowed so
- * they can never affect the site.
+ * Sends to the Cloudflare Worker:
+ *   page_view   once per page load (with ?ref= attribution, if any)
+ *   engaged     once per page, when the visitor gives real input (pointer,
+ *               touch, keys) AND reads for 10 s, scrolls past half the page,
+ *               or clicks a tracked link. Headless scanners almost never do.
+ *   link_click  resume/PDF, email, LinkedIn, GitHub, calendar, case-study and
+ *               other outbound links (target host+path only, no query)
+ *   page_exit   when the page is hidden: foreground time, active time,
+ *               deepest scroll
+ * Collects no form data, no cookies, no text content and no fingerprinting
+ * attributes. Tracking failures are swallowed so they can never affect the site.
+ *
+ * Attribution: share links as ...?ref=acme-recruiter. The tag is remembered
+ * on this browser for 90 days so later visits are attributed too.
  *
  * Opt out: visit any page with ?analytics=off (re-enable with ?analytics=on).
  * Browsers sending Global Privacy Control or Do Not Track are not tracked.
@@ -20,6 +30,14 @@
   var KEY_SESSION = 'pa_session';
   var KEY_SEEN = 'pa_seen';
   var KEY_OPTOUT = 'pa_optout';
+  var KEY_REF = 'pa_ref';
+  var REF_RE = /^[A-Za-z0-9._~-]{1,64}$/;
+  var REF_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+  var ENGAGED_ACTIVE_MS = 10000;
+  var ENGAGED_SCROLL_PCT = 50;
+  var IDLE_MS = 30000; // input older than this no longer counts as active
+  var TICK_MS = 1000;
+  var MAX_CLICK_EVENTS = 20;
 
   // Guard against double initialisation (script included twice, re-executed).
   if (window.__portfolioAnalytics) return;
@@ -140,6 +158,64 @@
     }
   }
 
+  // First-touch attribution: ?ref= (or utm_source) on this URL, else a tag
+  // remembered from an earlier visit within REF_TTL_MS.
+  function attributionRef(local, now) {
+    var tag = null;
+    try {
+      var p = new URLSearchParams(window.location.search);
+      tag = p.get('ref') || p.get('utm_source');
+    } catch (e) {}
+    if (tag && REF_RE.test(tag)) {
+      if (local) local.setItem(KEY_REF, JSON.stringify({ ref: tag, at: now }));
+      return tag;
+    }
+    if (!local) return undefined;
+    try {
+      var rec = JSON.parse(local.getItem(KEY_REF) || 'null');
+      if (rec && typeof rec.ref === 'string' && REF_RE.test(rec.ref) && now - rec.at < REF_TTL_MS) return rec.ref;
+    } catch (e) {}
+    return undefined;
+  }
+
+  function touchPoints() {
+    var n = navigator.maxTouchPoints;
+    return typeof n === 'number' && n >= 0 ? Math.min(Math.floor(n), 64) : undefined;
+  }
+
+  function scrollPct() {
+    var de = document.documentElement || {};
+    var body = document.body || {};
+    var full = Math.max(de.scrollHeight || 0, body.scrollHeight || 0);
+    var vh = window.innerHeight || de.clientHeight || 0;
+    var y = window.pageYOffset || de.scrollTop || 0;
+    if (!full || !vh) return 0;
+    if (full <= vh) return 100;
+    return Math.max(0, Math.min(100, Math.round(((y + vh) / full) * 100)));
+  }
+
+  // Which outbound/intent links to report. Returns null for links we ignore
+  // (ordinary internal navigation is covered by the next page_view).
+  function classifyLink(href) {
+    var u;
+    try {
+      u = new URL(href, window.location.href);
+    } catch (e) {
+      return null;
+    }
+    if (u.protocol === 'mailto:') return { kind: 'email', target: 'mailto' };
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    var internal = u.hostname === window.location.hostname;
+    var host = u.hostname.replace(/^www\./, '');
+    var target = (internal ? u.pathname : host + u.pathname).replace(/\s/g, '').slice(0, 200) || '/';
+    if (/\.pdf$/i.test(u.pathname)) return { kind: /resume|cv/i.test(u.pathname) ? 'resume' : 'pdf', target: target };
+    if (internal) return /\/case-studies\//.test(u.pathname) ? { kind: 'case_study', target: target } : null;
+    if (/(^|\.)linkedin\.com$/.test(host)) return { kind: 'linkedin', target: target };
+    if (/(^|\.)github\.com$/.test(host)) return { kind: 'github', target: target };
+    if (/(^|\.)(calendly\.com|cal\.com)$/.test(host)) return { kind: 'calendar', target: target };
+    return { kind: 'outbound', target: target };
+  }
+
   function send(payload, useBeacon) {
     // text/plain is a CORS-safelisted type: no preflight, and it works with
     // sendBeacon. The Worker parses it as JSON and validates it strictly.
@@ -199,9 +275,105 @@
       screen: window.screen ? window.screen.width + 'x' + window.screen.height : undefined,
       timezone: timezone(),
       language: language(),
-      automation: navigator.webdriver === true
+      automation: navigator.webdriver === true,
+      ref: attributionRef(local, now),
+      touch_points: touchPoints()
     };
     send(view, false);
+
+    function base(type, t) {
+      return {
+        v: common.v,
+        event_id: randomId(),
+        event_type: type,
+        timestamp: new Date(t).toISOString(),
+        page_url: common.page_url,
+        page_path: common.page_path,
+        session_id: common.session_id,
+        view_id: viewId
+      };
+    }
+
+    // ---- engagement: real input, active time, scroll depth -----------------
+    var interacted = false;
+    var lastInput = 0;
+    var activeMs = 0;
+    var initialScroll = scrollPct();
+    var maxScroll = initialScroll;
+    var engagedSent = false;
+    var clicksSent = 0;
+    var ticker = null;
+    var lastTick = 0;
+
+    function maybeEngage(forced) {
+      if (engagedSent || !interacted) return;
+      var trigger = forced ||
+        (activeMs >= ENGAGED_ACTIVE_MS ? 'active_time'
+          : maxScroll >= ENGAGED_SCROLL_PCT && maxScroll > initialScroll ? 'scroll' : null);
+      if (!trigger) return;
+      engagedSent = true;
+      var t = Date.now();
+      touchSession(session, t);
+      var evt = base('engaged', t);
+      evt.active_ms = Math.min(Math.round(activeMs), 86400000);
+      evt.max_scroll_pct = maxScroll;
+      evt.trigger = trigger;
+      send(evt, true);
+    }
+
+    function tick() {
+      var t = Date.now();
+      if (document.visibilityState === 'visible' && t - lastInput < IDLE_MS) activeMs += Math.min(t - lastTick, 2 * TICK_MS);
+      lastTick = t;
+      maybeEngage();
+    }
+    function startTicker() {
+      if (ticker || !window.setInterval || document.visibilityState !== 'visible') return;
+      lastTick = Date.now();
+      ticker = window.setInterval(tick, TICK_MS);
+    }
+    function stopTicker() {
+      if (!ticker) return;
+      tick();
+      window.clearInterval(ticker);
+      ticker = null;
+    }
+
+    // Synthetic events dispatched by scripts have isTrusted === false.
+    function onInput(e) {
+      if (e && e.isTrusted === false) return;
+      interacted = true;
+      lastInput = Date.now();
+      startTicker();
+      maybeEngage();
+    }
+    function onScroll() {
+      var pct = scrollPct();
+      if (pct > maxScroll) maxScroll = pct;
+      maybeEngage();
+    }
+    var passive = { passive: true, capture: true };
+    ['pointerdown', 'pointermove', 'touchstart', 'keydown', 'wheel'].forEach(function (type) {
+      window.addEventListener(type, onInput, passive);
+    });
+    window.addEventListener('scroll', onScroll, passive);
+
+    document.addEventListener('click', function (e) {
+      try {
+        if (!e || e.isTrusted === false || clicksSent >= MAX_CLICK_EVENTS) return;
+        var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (!a) return;
+        var info = classifyLink(a.getAttribute('href'));
+        if (!info) return;
+        onInput(e);
+        maybeEngage('click');
+        clicksSent++;
+        var evt = base('link_click', Date.now());
+        evt.link_kind = info.kind;
+        evt.link_target = info.target;
+        send(evt, true);
+      } catch (err) {}
+    }, true);
 
     // Foreground time on this page, reported when the page is hidden.
     var visibleMs = 0;
@@ -219,27 +391,30 @@
       exitsSent++;
       lastExitVisible = visibleMs;
       touchSession(session, t);
-      send({
-        v: common.v,
-        event_id: randomId(),
-        event_type: 'page_exit',
-        timestamp: new Date(t).toISOString(),
-        page_url: common.page_url,
-        page_path: common.page_path,
-        session_id: common.session_id,
-        view_id: viewId,
-        visible_ms: Math.min(Math.round(visibleMs), 86400000)
-      }, true);
+      var evt = base('page_exit', t);
+      evt.visible_ms = Math.min(Math.round(visibleMs), 86400000);
+      evt.active_ms = Math.min(Math.round(activeMs), 86400000);
+      evt.max_scroll_pct = maxScroll;
+      evt.interacted = interacted;
+      send(evt, true);
     }
 
     document.addEventListener('visibilitychange', function () {
-      if (document.visibilityState === 'hidden') flushExit();
-      else if (visibleSince === null) {
-        visibleSince = Date.now();
-        touchSession(session, visibleSince);
+      if (document.visibilityState === 'hidden') {
+        stopTicker();
+        flushExit();
+      } else {
+        if (visibleSince === null) {
+          visibleSince = Date.now();
+          touchSession(session, visibleSince);
+        }
+        if (interacted) startTicker();
       }
     });
-    window.addEventListener('pagehide', flushExit);
+    window.addEventListener('pagehide', function () {
+      stopTicker();
+      flushExit();
+    });
     window.addEventListener('pageshow', function (e) {
       if (e.persisted && document.visibilityState === 'visible') visibleSince = Date.now();
     });
