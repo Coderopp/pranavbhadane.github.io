@@ -34,6 +34,13 @@ export async function rateLimitHit(db, scope, id, limit, windowSeconds, nowMs) {
   return { allowed: count <= limit, count };
 }
 
+/** Current count in the fixed window, without incrementing. */
+export async function rateLimitCount(db, scope, id, windowSeconds, nowMs) {
+  const windowStart = Math.floor(nowMs / 1000 / windowSeconds) * windowSeconds;
+  const row = await db.prepare('SELECT count FROM rate_limits WHERE key = ?').bind(`${scope}:${id}:${windowStart}`).first();
+  return row?.count ?? 0;
+}
+
 // --------------------------------------------------------------------- events
 
 /** Returns true if the event was inserted, false if event_id already existed. */
