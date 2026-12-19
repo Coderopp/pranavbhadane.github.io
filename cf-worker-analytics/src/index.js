@@ -18,13 +18,14 @@ import { emailConfigured, loadConfig, MAX_BODY_BYTES, VERSION } from './config.j
 import { corsHeaders, empty, isAllowedOrigin, json, text } from './http.js';
 import { decideNotification, dispatchImmediate, sendAndRecord } from './notify/policy.js';
 import { verifyWebhook } from './notify/resend.js';
-import { crawlerAlertEmail, digestEmail, humanSessionEmail } from './notify/templates.js';
+import { crawlerAlertEmail, digestEmail, engagedSessionEmail, humanSessionEmail } from './notify/templates.js';
 import * as storage from './storage.js';
 import { hashIp } from './util/ip.js';
 import { daysAgoIso } from './util/time.js';
 import { isAcceptedContentType, readBodyLimited, validateEvent } from './validate.js';
 
 const LOG_RATE_PER_MINUTE = 10;
+const BURST_WINDOW_MS = 10 * 1000;
 const MAX_WEBHOOK_BYTES = 64 * 1024;
 
 function serverMeta(request) {
@@ -139,8 +140,23 @@ async function handleTrack(request, env, ctx, cfg) {
     return json(429, { error: 'rate_limited' }, { ...cors, 'Retry-After': '60' });
   }
 
+  // Burst context: other fresh sessions from the same network in the last few seconds.
+  const recentSessionsSameAsn =
+    event.event_type === 'page_view' && event.session_new
+      ? await storage.countRecentSessionsFromAsn(db, { asn: server.asn, sessionId: event.session_id, sinceIso: new Date(started - BURST_WINDOW_MS).toISOString() })
+      : 0;
+
   const classification = await classifyRequest(
-    { userAgent, headers: request.headers, cf: request.cf, ip: server.ip, jsExecuted: true, client: { automation: event.automation } },
+    {
+      userAgent,
+      headers: request.headers,
+      cf: request.cf,
+      ip: server.ip,
+      jsExecuted: true,
+      now: started,
+      client: { automation: event.automation, eventType: event.event_type, screen: event.screen, timezone: event.timezone, touch_points: event.touch_points },
+      context: { recentSessionsSameAsn },
+    },
     { verify: cfg.verifyCrawlers }
   );
   const ua = parseUserAgent(userAgent, { mobile: request.headers.get('sec-ch-ua-mobile') });
@@ -170,6 +186,14 @@ async function handleTrack(request, env, ctx, cfg) {
     is_returning: event.returning,
     visible_ms: event.event_type === 'page_view' ? null : event.visible_ms,
     automation_flag: event.automation,
+    ref: event.ref,
+    touch_points: event.touch_points,
+    active_ms: event.event_type === 'page_view' ? null : event.active_ms,
+    max_scroll_pct: event.event_type === 'page_view' ? null : event.max_scroll_pct,
+    interacted: event.interacted,
+    engage_trigger: event.trigger,
+    link_kind: event.link_kind,
+    link_target: event.link_target,
     category: classification.category,
     bot_name: classification.bot_name,
     operator: classification.operator,
@@ -197,6 +221,7 @@ async function handleTrack(request, env, ctx, cfg) {
   if (!inserted) return json(200, { status: 'duplicate' }, cors);
 
   let isNewSession = false;
+  let engagement = { session: null, firstEngagement: false };
   if (isHuman) {
     if (event.event_type === 'page_view') {
       const s = await storage.upsertSessionForView(db, {
@@ -215,8 +240,14 @@ async function handleTrack(request, env, ctx, cfg) {
         region: server.region,
         city: server.city,
         ip_hash: ipHash,
+        ref: event.ref,
+        asn: server.asn,
       });
       isNewSession = s.isNew;
+    } else if (event.event_type === 'engaged') {
+      engagement = await storage.applyEngagement(db, { ...event, client_ts: event.timestamp, received_at: receivedAt });
+    } else if (event.event_type === 'link_click') {
+      await storage.applyLinkClick(db, { ...event, received_at: receivedAt });
     } else {
       await storage.applyPageExit(db, { ...event, client_ts: event.timestamp, received_at: receivedAt });
     }
@@ -224,7 +255,7 @@ async function handleTrack(request, env, ctx, cfg) {
     await storage.insertCrawlerLog(db, crawlerLogRow({ kind: 'event', request, server, ipHash, userAgent, receivedAt, classification, cfBot, event }));
   }
 
-  const decision = decideNotification({ classification, eventType: event.event_type, isNewSession, cfg });
+  const decision = decideNotification({ classification, eventType: event.event_type, isNewSession, firstEngagement: engagement.firstEngagement, sessionNotified: Boolean(engagement.session?.notified), cfg });
   let notification = { status: decision.action, reason: decision.reason };
   if (decision.action === 'immediate') {
     notification = await dispatchImmediate({
@@ -236,7 +267,9 @@ async function handleTrack(request, env, ctx, cfg) {
       decisionInput: { classification, ipHash, sessionId: event.session_id, eventId: event.event_id, pagePath: event.page_path },
       buildEmail: () =>
         isHuman
-          ? humanSessionEmail({ event, classification, ua, server, cfBot, receivedAt })
+          ? event.event_type === 'engaged'
+            ? engagedSessionEmail({ event, session: engagement.session, classification, ua, server, cfBot, receivedAt })
+            : humanSessionEmail({ event, classification, ua, server, cfBot, receivedAt })
           : crawlerAlertEmail({ event, classification, server, cfBot, receivedAt, kind: 'event' }),
     });
   }

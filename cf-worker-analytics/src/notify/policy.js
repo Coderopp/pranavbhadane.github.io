@@ -12,14 +12,22 @@ import { sendEmail } from './resend.js';
  * Pure policy decision (no I/O).
  * @returns {{ action: 'immediate'|'digest'|'none', reason: string }}
  */
-export function decideNotification({ classification, eventType, isNewSession, cfg }) {
+export function decideNotification({ classification, eventType, isNewSession, firstEngagement = false, sessionNotified = false, cfg }) {
   const policy = cfg.policy[classification.category] || 'digest';
   if (policy === 'off') return { action: 'none', reason: 'policy_off' };
   if (policy === 'digest') return { action: 'digest', reason: 'policy_digest' };
 
   if (classification.category === CATEGORY.HUMAN) {
-    if (eventType !== 'page_view') return { action: 'digest', reason: 'not_a_page_view' };
-    if (!isNewSession) return { action: 'digest', reason: 'session_already_seen' };
+    if (cfg.humanNotifyTrigger === 'engaged') {
+      // Default: a page load proves nothing (scanners run real browsers).
+      // Alert once per session, when the visitor actually interacts.
+      if (eventType === 'page_view') return { action: 'digest', reason: 'awaiting_engagement' };
+      if (eventType !== 'engaged') return { action: 'digest', reason: 'not_an_engagement' };
+      if (!firstEngagement || sessionNotified) return { action: 'digest', reason: 'session_already_seen' };
+    } else {
+      if (eventType !== 'page_view') return { action: 'digest', reason: 'not_a_page_view' };
+      if (!isNewSession) return { action: 'digest', reason: 'session_already_seen' };
+    }
     if (CONFIDENCE_RANK[classification.confidence] < CONFIDENCE_RANK[cfg.minHumanConfidence]) {
       return { action: 'digest', reason: 'below_min_confidence' };
     }

@@ -30,6 +30,8 @@ MAX_IMMEDIATE_EMAILS_PER_HOUR = "10"
 NOTIFY_IP_COOLDOWN_MINUTES = "5"
 CRAWLER_ALERT_COOLDOWN_MINUTES = "60"
 NOTIFY_MIN_HUMAN_CONFIDENCE = "Low confidence"
+# "engaged" (default): email when a session gives real input. "page_view": v2.0 behaviour.
+NOTIFY_HUMAN_TRIGGER = "engaged"
 IP_RETENTION_DAYS = "30"
 EVENT_RETENTION_DAYS = "180"
 VERIFY_CRAWLERS = "true"

@@ -410,7 +410,7 @@ describe('digest, retention and webhooks', () => {
     assert.equal(out.digest, 'sent');
     assert.equal(out.retention, 'ok');
     const sent = JSON.parse(fetchMock.resendCalls()[0].init.body);
-    assert.match(sent.subject, /^Portfolio Analytics Digest — \d{4}-\d{2}-\d{2} \(1 browser session · 2 automated requests\)$/);
+    assert.match(sent.subject, /^Portfolio Analytics Digest — \d{4}-\d{2}-\d{2} \(0 engaged · 1 browser session · 2 automated requests\)$/);
     assert.match(sent.text, /facebookexternalhit \(Meta\)/);
     assert.match(sent.text, /meta-externalagent/);
     assert.match(sent.text, /DIRECT ANALYTICS-ENDPOINT REQUESTS/);

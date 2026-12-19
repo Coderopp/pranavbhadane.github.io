@@ -24,13 +24,27 @@ function memoryStorage(initial = {}) {
   };
 }
 
-function browser({ href = 'https://coderopp.github.io/pranavbhadane.github.io/career.html?utm_source=linkedin&email=x@y.z#top', referrer = 'https://www.linkedin.com/feed/?trk=abc', session = memoryStorage(), local = memoryStorage(), navigatorExtra = {}, noSessionStorage = false, fetchImpl } = {}) {
+function browser({ href = 'https://coderopp.github.io/pranavbhadane.github.io/career.html?utm_source=linkedin&email=x@y.z#top', referrer = 'https://www.linkedin.com/feed/?trk=abc', session = memoryStorage(), local = memoryStorage(), navigatorExtra = {}, noSessionStorage = false, fetchImpl, pageHeight = 4000 } = {}) {
   const sent = [];
   const listeners = {};
   const url = new URL(href);
+  // Fake clock + interval timers so active-time accounting is deterministic.
+  const clock = { now: Date.UTC(2026, 11, 19, 10, 0, 0) };
+  const intervals = new Map();
+  let nextTimer = 1;
+  class FakeDate extends Date {
+    constructor(...args) {
+      super(...(args.length ? args : [clock.now]));
+    }
+    static now() {
+      return clock.now;
+    }
+  }
   const doc = {
     referrer,
     visibilityState: 'visible',
+    documentElement: { scrollHeight: pageHeight, clientHeight: 800, scrollTop: 0 },
+    body: { scrollHeight: pageHeight },
     addEventListener: (type, fn) => {
       (listeners[type] ||= []).push(fn);
     },
@@ -38,6 +52,14 @@ function browser({ href = 'https://coderopp.github.io/pranavbhadane.github.io/ca
   const win = {
     location: { href, hostname: url.hostname, pathname: url.pathname, search: url.search },
     screen: { width: 1440, height: 900 },
+    innerHeight: 800,
+    pageYOffset: 0,
+    setInterval: (fn) => {
+      const id = nextTimer++;
+      intervals.set(id, fn);
+      return id;
+    },
+    clearInterval: (id) => intervals.delete(id),
     crypto: globalThis.crypto,
     AbortController,
     addEventListener: (type, fn) => {
@@ -62,7 +84,7 @@ function browser({ href = 'https://coderopp.github.io/pranavbhadane.github.io/ca
     },
     ...navigatorExtra,
   };
-  const context = { window: win, document: doc, navigator: nav, fetch: win.fetch, AbortController, URL, URLSearchParams, Blob, Intl, JSON, Date, Math, setTimeout, clearTimeout, Uint8Array, Response };
+  const context = { window: win, document: doc, navigator: nav, fetch: win.fetch, AbortController, URL, URLSearchParams, Blob, Intl, JSON, Date: FakeDate, Math, setTimeout, clearTimeout, Uint8Array, Response };
   win.window = win;
   vm.createContext(context);
   return {
@@ -75,6 +97,23 @@ function browser({ href = 'https://coderopp.github.io/pranavbhadane.github.io/ca
     },
     session,
     local,
+    /** Advance the fake clock, running interval timers once per second. */
+    advance(ms) {
+      for (let t = 0; t < ms; t += 1000) {
+        clock.now += 1000;
+        for (const fn of [...intervals.values()]) fn();
+      }
+    },
+    input: (type = 'pointermove', isTrusted = true) => (listeners[type] || []).forEach((fn) => fn({ type, isTrusted })),
+    scrollTo(y) {
+      win.pageYOffset = y;
+      (listeners.scroll || []).forEach((fn) => fn({ isTrusted: true }));
+    },
+    click(href, isTrusted = true) {
+      const anchor = { getAttribute: (k) => (k === 'href' ? href : null) };
+      (listeners.click || []).forEach((fn) => fn({ isTrusted, target: { closest: () => anchor } }));
+    },
+    timers: intervals,
   };
 }
 
@@ -183,5 +222,126 @@ describe('analytics.js', () => {
     const throwing = browser({ fetchImpl: () => { throw new Error('boom'); } });
     assert.doesNotThrow(() => throwing.run());
     await flush();
+  });
+});
+
+describe('analytics.js engagement (v2.1)', () => {
+  const ofType = (b, type) => b.sent.filter((x) => x.body.event_type === type).map((x) => x.body);
+  const valid = (body) => {
+    const v = validateEvent(body);
+    assert.ok(v.ok, JSON.stringify(v.errors));
+    return v.event;
+  };
+
+  test('?ref= is sent, remembered for later visits, and touch points are reported', () => {
+    const local = memoryStorage();
+    const a = browser({ local, href: 'https://coderopp.github.io/pranavbhadane.github.io/?ref=acme-recruiter', navigatorExtra: { maxTouchPoints: 5 } });
+    a.run();
+    assert.equal(a.sent[0].body.ref, 'acme-recruiter');
+    assert.equal(a.sent[0].body.touch_points, 5);
+    valid(a.sent[0].body);
+    const b = browser({ local, href: 'https://coderopp.github.io/pranavbhadane.github.io/decks.html' });
+    b.run();
+    assert.equal(b.sent[0].body.ref, 'acme-recruiter', 'first-touch ref remembered');
+    const c = browser({ href: 'https://coderopp.github.io/pranavbhadane.github.io/?ref=bad%20tag!' });
+    c.run();
+    assert.equal(c.sent[0].body.ref, undefined, 'invalid tag dropped');
+  });
+
+  test('a page left open with no input never sends engaged and starts no timer', async () => {
+    const b = browser();
+    b.run();
+    b.advance(60000);
+    b.scrollTo(3500); // programmatic scroll without input
+    b.input('pointermove', false); // synthetic event from a script
+    await flush();
+    assert.equal(ofType(b, 'engaged').length, 0);
+    assert.equal(b.timers.size, 0);
+    b.hide();
+    await flush();
+    const exit = ofType(b, 'page_exit')[0];
+    assert.equal(exit.interacted, false);
+    assert.equal(exit.active_ms, 0);
+    valid(exit);
+  });
+
+  test('real input plus 10 s of activity sends exactly one engaged (active_time)', async () => {
+    const b = browser();
+    b.run();
+    for (let i = 0; i < 12; i++) {
+      b.input('pointermove');
+      b.advance(1000);
+    }
+    await flush();
+    const engaged = ofType(b, 'engaged');
+    assert.equal(engaged.length, 1);
+    assert.equal(engaged[0].trigger, 'active_time');
+    assert.ok(engaged[0].active_ms >= 10000);
+    assert.equal(engaged[0].view_id, b.sent[0].body.event_id);
+    valid(engaged[0]);
+  });
+
+  test('idle time does not count as active', async () => {
+    const b = browser();
+    b.run();
+    b.input('keydown');
+    b.advance(60000); // only the first 30 s after input count
+    b.hide();
+    await flush();
+    const exit = ofType(b, 'page_exit')[0];
+    assert.ok(exit.active_ms <= 31000 && exit.active_ms >= 29000, String(exit.active_ms));
+  });
+
+  test('input plus scrolling past half the page sends engaged (scroll)', async () => {
+    const b = browser();
+    b.run();
+    b.input('wheel');
+    b.scrollTo(1600); // (1600 + 800) / 4000 = 60%
+    await flush();
+    const engaged = ofType(b, 'engaged');
+    assert.equal(engaged.length, 1);
+    assert.equal(engaged[0].trigger, 'scroll');
+    assert.equal(engaged[0].max_scroll_pct, 60);
+  });
+
+  test('tracked link clicks send link_click (and engaged); ordinary internal links do not', async () => {
+    const b = browser({ href: 'https://coderopp.github.io/pranavbhadane.github.io/' });
+    b.run();
+    b.click('assets/pdfs/Resume-Pranav.pdf');
+    b.click('mailto:someone@example.com');
+    b.click('https://www.linkedin.com/in/pranav-bhadane-iitkgp/?trk=x');
+    b.click('https://github.com/Coderopp');
+    b.click('case-studies/flipkart-2025-strategy.html');
+    b.click('decks.html');
+    b.click('assets/pdfs/Resume-Pranav.pdf', false); // synthetic click
+    await flush();
+    const clicks = ofType(b, 'link_click');
+    assert.deepEqual(clicks.map((c) => [c.link_kind, c.link_target]), [
+      ['resume', '/pranavbhadane.github.io/assets/pdfs/Resume-Pranav.pdf'],
+      ['email', 'mailto'],
+      ['linkedin', 'linkedin.com/in/pranav-bhadane-iitkgp/'],
+      ['github', 'github.com/Coderopp'],
+      ['case_study', '/pranavbhadane.github.io/case-studies/flipkart-2025-strategy.html'],
+    ]);
+    clicks.forEach(valid);
+    const engaged = ofType(b, 'engaged');
+    assert.equal(engaged.length, 1);
+    assert.equal(engaged[0].trigger, 'click');
+  });
+
+  test('page_exit carries scroll depth and active time', async () => {
+    const b = browser();
+    b.run();
+    b.input('touchstart');
+    b.scrollTo(3200);
+    b.advance(5000);
+    b.hide();
+    await flush();
+    const exit = ofType(b, 'page_exit')[0];
+    assert.equal(exit.interacted, true);
+    assert.equal(exit.max_scroll_pct, 100);
+    assert.ok(exit.active_ms >= 5000);
+    assert.equal(b.timers.size, 0, 'timer stops when hidden');
+    valid(exit);
   });
 });

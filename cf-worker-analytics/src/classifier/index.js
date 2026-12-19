@@ -16,7 +16,7 @@
 
 import { CATEGORY, CONFIDENCE, VERIFICATION } from './categories.js';
 import { GENERIC_BOT_PATTERNS, GENERIC_NON_BROWSER_BOT, HOSTING_ASNS, SIGNATURES } from './signatures.js';
-import { isBrowserLike, parseUserAgent, platformHintMismatch } from './useragent.js';
+import { DEVICE, isBrowserLike, parseUserAgent, platformHintMismatch } from './useragent.js';
 import { cloudflareBotSignals, verifyCrawler } from './verify.js';
 
 export function matchSignature(ua, signatures = SIGNATURES) {
@@ -48,7 +48,8 @@ function result(fields) {
  * @param {object|undefined} input.cf     request.cf (may be undefined in local dev / tests)
  * @param {string|null} input.ip          CF-Connecting-IP
  * @param {boolean} input.jsExecuted      True when the request is a validated page event sent by analytics.js
- * @param {object} [input.client]         Browser-reported signals ({ automation: boolean })
+ * @param {object} [input.client]         Browser-reported signals ({ automation, screen, timezone, touch_points })
+ * @param {object} [input.context]        Server-side context ({ recentSessionsSameAsn })
  * @param {object} [deps]                 { fetchImpl, verify: boolean, signatures }
  */
 export async function classifyRequest(input, deps = {}) {
@@ -178,8 +179,34 @@ export async function classifyRequest(input, deps = {}) {
   if (!headers.get('sec-fetch-mode') && supportsFetchMetadata(parsed)) negatives.push('missing_sec_fetch_headers');
   if (platformHintMismatch(parsed.os, headers.get('sec-ch-ua-platform'))) negatives.push('client_hint_platform_mismatch');
   if (headers.get('sec-ch-ua-mobile') === '?1' && parsed.device === 'Desktop/laptop candidate') negatives.push('client_hint_mobile_mismatch');
+  const anomalies = [...negatives.filter((n) => n !== 'missing_sec_fetch_headers'), ...fingerprintAnomalies(parsed, input.client, ua, input.now ?? Date.now())];
+  negatives.push(...anomalies.filter((a) => !negatives.includes(a)));
+  const burst = input.context?.recentSessionsSameAsn ?? 0;
+  if (burst >= BURST_MIN_OTHER_SESSIONS) {
+    const signal = `session_burst_same_asn=${burst + 1}`;
+    anomalies.push(signal);
+    negatives.push(signal);
+  }
   const asn = Number(cf?.asn);
-  if (HOSTING_ASNS.has(asn)) negatives.push(`hosting_provider_asn=AS${asn}`);
+  const hosting = HOSTING_ASNS.has(asn);
+  if (hosting) negatives.push(`hosting_provider_asn=AS${asn}`);
+
+  // A cloud IP alone is not proof of automation (VPNs, corporate proxies,
+  // cloud desktops). A cloud IP *plus* a browser fingerprint that a real
+  // device would not produce, or two such inconsistencies anywhere, is how
+  // headless scanners and link-checkers look.
+  if ((hosting && anomalies.length >= 1) || anomalies.length >= 2) {
+    return result({
+      category: CATEGORY.AGENT,
+      bot_name: hosting ? 'Likely automated browser (cloud-hosted)' : 'Likely automated browser (inconsistent fingerprint)',
+      operator: hosting && cf?.asOrganization ? String(cf.asOrganization).slice(0, 120) : null,
+      purpose: 'Headless or scripted browser: link scanner, preview service, monitor or crawler',
+      detection_method: 'heuristic_browser_fingerprint',
+      confidence: CONFIDENCE.MEDIUM,
+      signals: [...signals, ...negatives],
+      raw_user_agent: ua,
+    });
+  }
 
   let confidence = CONFIDENCE.MEDIUM;
   if (negatives.length) confidence = CONFIDENCE.LOW;
@@ -192,6 +219,50 @@ export async function classifyRequest(input, deps = {}) {
     signals: [...signals, ...negatives],
     raw_user_agent: ua,
   });
+}
+
+const BURST_MIN_OTHER_SESSIONS = 2; // 3+ new sessions from one ASN within the burst window
+
+// Timezones a real, configured device essentially never reports. "Etc/Unknown"
+// is what Chromium returns when no zone is configured (containers). UTC is
+// also reported by privacy modes (Tor, Firefox resistFingerprinting), so it
+// only ever counts as one anomaly and never decides on its own.
+const UNSET_TIMEZONES = new Set(['UTC', 'Etc/UTC', 'Etc/Unknown', 'Etc/GMT', 'GMT', 'Universal', 'Zulu']);
+
+/**
+ * Browser-reported values that contradict the User-Agent or match headless
+ * defaults. Only evaluated for page_view events, which carry these fields.
+ */
+export function fingerprintAnomalies(parsed, client = {}, ua = '', now = Date.now()) {
+  const out = [];
+  if (!client || client.eventType !== 'page_view') return out;
+  const screen = typeof client.screen === 'string' ? client.screen.match(/^(\d+)x(\d+)$/) : null;
+  if (!client.screen) out.push('screen_unavailable');
+  if (screen) {
+    const w = Number(screen[1]);
+    const h = Number(screen[2]);
+    if ((w === 800 && h === 600) || (w === 1024 && h === 768 && parsed.device === DEVICE.DESKTOP && /Linux/.test(parsed.os))) out.push('headless_default_screen');
+    // Phones report CSS pixels: the short side is ~320-480. A "phone" with a
+    // 1200px short side is a desktop pretending to be one.
+    if (parsed.device === DEVICE.MOBILE && Math.min(w, h) > 600) out.push('screen_device_mismatch');
+  }
+  if (!client.timezone || UNSET_TIMEZONES.has(client.timezone)) out.push('timezone_unset_or_utc');
+  if ((parsed.device === DEVICE.MOBILE || parsed.device === DEVICE.TABLET) && client.touch_points === 0) out.push('touch_device_mismatch');
+  // Chromium auto-updates every ~4 weeks; a build 3+ years behind is almost
+  // always a hard-coded scanner User-Agent.
+  if (CHROMIUM_FAMILY.has(parsed.browser) && parsed.browser_major && parsed.browser_major < expectedChromiumMajor(now) - 40) out.push('obsolete_browser_version');
+  // Legacy EdgeHTML token ("Edge/12.246") glued onto a modern Chromium UA:
+  // a stock string used by scraping and scanning tools, never by real Edge.
+  const chromium = ua.match(/Chrome\/(\d+)/);
+  if (/\bEdge\/1[2-8]\./.test(ua) && chromium && Number(chromium[1]) >= 80) out.push('spoofed_legacy_edge_token');
+  return out;
+}
+
+const CHROMIUM_FAMILY = new Set(['Chrome-compatible', 'Chrome (iOS, WebKit)', 'Edge', 'Opera']);
+
+// Chrome 120 shipped 2023-12-06; majors follow every 4 weeks.
+export function expectedChromiumMajor(nowMs) {
+  return 120 + Math.floor((nowMs - Date.UTC(2023, 11, 6)) / (28 * 86400000));
 }
 
 // Fetch Metadata (Sec-Fetch-*) headers: Chromium 76+, Firefox 90+, Safari 16.4+.
