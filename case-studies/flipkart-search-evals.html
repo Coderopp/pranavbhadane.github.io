@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Reverse-Engineering Flipkart Search — Pranav Bhadane</title>
+  <meta name="description" content="What does &quot;relevant&quot; actually mean when 1,133 real shopper queries meet India's largest e-commerce search engine? A search evals case study with an LLM judge.">
+  <meta name="keywords" content="Flipkart search, search evals, LLM-as-judge, search relevance, sponsored results, e-commerce search, IRCA+">
+  <meta name="author" content="Pranav Bhadane">
+  <meta name="robots" content="index, follow">
+  <link rel="canonical" href="https://coderopp.github.io/pranavbhadane.github.io/case-studies/flipkart-search-evals.html">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://coderopp.github.io/pranavbhadane.github.io/case-studies/flipkart-search-evals.html">
+  <meta property="og:title" content="Reverse-Engineering Flipkart Search">
+  <meta property="og:description" content="1,133 shopper queries, 18,007 product pages, an LLM judge, and 9,791 hidden ads.">
+  <meta property="og:image" content="https://coderopp.github.io/pranavbhadane.github.io/assets/og-image.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Reverse-Engineering Flipkart Search">
+  <meta name="twitter:description" content="1,133 shopper queries, 18,007 product pages, an LLM judge, and 9,791 hidden ads.">
+  <meta name="twitter:image" content="https://coderopp.github.io/pranavbhadane.github.io/assets/og-image.png">
+  <meta name="theme-color" content="#0b0d10">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css">
+  <style>
+    .back-link{display:inline-flex;margin-top:40px;color:var(--accent);font-size:14px}
+    .case{max-width:860px;margin:40px auto 80px}
+    .case header{margin-bottom:40px}
+    .badge{display:inline-block;border:1px solid var(--border);border-radius:999px;padding:5px 11px;color:var(--accent);font:600 12px var(--font-mono)}
+    h1{font-size:clamp(2.35rem,6vw,4rem);line-height:1.05;margin:16px 0}
+    .lede{max-width:720px;color:var(--muted);font-size:1.1rem}
+    .case section{margin-top:68px}
+    .case h2{font-size:clamp(1.55rem,3vw,2rem);margin-bottom:18px}
+    .case h3{font-size:1.25rem;margin:44px 0 10px}
+    .case p{margin:14px 0}
+    .case ul,.case ol{padding-left:22px}
+    .case li{margin:9px 0}
+
+    .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;margin-top:32px;background:var(--border);border:1px solid var(--border);border-radius:var(--card-radius);overflow:hidden}
+    .stats div{background:var(--card-bg);padding:20px}
+    .stats b{display:block;font:600 1.8rem var(--font-display);letter-spacing:-.03em}
+    .stats span{display:block;margin-top:4px;font-size:13px;line-height:1.45;color:var(--muted)}
+
+    .callout{margin:26px 0;padding:22px;border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:var(--card-radius);background:var(--card-bg);font-size:1.05rem}
+    .closing{margin-top:68px;font:600 clamp(1.2rem,2.6vw,1.5rem)/1.45 var(--font-display)}
+    .stack{color:var(--muted);font:13px/1.8 var(--font-mono)}
+
+    .table{overflow-x:auto;margin:22px 0}
+    table{width:100%;border-collapse:collapse;font-size:.93rem}
+    th,td{padding:12px 13px;text-align:left;vertical-align:top;border:1px solid var(--border)}
+    thead th{color:var(--accent);background:var(--card-bg-alt)}
+    tbody th{font-weight:400}
+    .num{width:32%;font-weight:600;font-variant-numeric:tabular-nums}
+
+    /* Diagrams */
+    .diagram{margin:26px 0;padding:22px;border:1px solid var(--border);border-radius:var(--card-radius);background:var(--card-bg);text-align:center;font:13px/1.55 var(--font-mono)}
+    .diagram figcaption{margin-bottom:16px;color:var(--faint);font-size:12px}
+    .node{padding:11px 14px;border:1px solid var(--border-solid);border-radius:8px;background:var(--card-bg-alt)}
+    .node b{display:block}
+    .node small{display:block;font-size:12px;color:var(--muted)}
+    .node.accent{border-color:rgba(var(--accent-rgb),.6)}
+    .node.accent b{color:var(--accent)}
+    .solo{max-width:460px;margin:0 auto}
+    .arrow{margin:7px 0;color:var(--accent)}
+    .cols{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
+    .cols.three{grid-template-columns:repeat(3,1fr)}
+    .cols.four{grid-template-columns:repeat(4,1fr)}
+    .label{display:block;margin-bottom:4px;color:var(--faint);font-size:12px}
+    .steps{display:grid;grid-template-columns:repeat(5,1fr);gap:22px}
+    .steps .node{position:relative;padding:14px 8px}
+    .steps .node b{margin-top:6px;font-size:1.25rem}
+    .steps .node:not(:last-child)::after{content:'→';position:absolute;right:-18px;top:50%;transform:translateY(-50%);color:var(--accent)}
+
+    @media(max-width:680px){
+      .stats{grid-template-columns:repeat(2,1fr)}
+      .diagram{padding:16px}
+      .cols,.cols.three{grid-template-columns:1fr}
+      .cols.four{grid-template-columns:repeat(2,1fr)}
+      .steps{grid-template-columns:1fr}
+      .steps .node:not(:last-child)::after{content:'↓';right:auto;left:50%;top:auto;bottom:-22px;transform:translateX(-50%)}
+    }
+  </style>
+  <script src="../analytics.js" defer></script>
+  <script>try{document.documentElement.setAttribute('data-theme',localStorage.getItem('theme')||'dark')}catch(e){}</script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <div class="container">
+    <header class="site-header">
+      <nav aria-label="Primary">
+        <a class="brand" href="../index.html">~/pranav<span class="caret" aria-hidden="true">_</span></a>
+        <div class="nav-links">
+          <a href="../decks.html" aria-current="page">Work</a>
+          <a href="../career.html">Experience</a>
+          <a href="../thinking-and-execution.html">Writing</a>
+          <a class="nav-resume" href="../assets/pdfs/Resume-Pranav.pdf" target="_blank" rel="noopener">resume.pdf ↗</a>
+          <button class="theme-toggle" id="themeToggle" aria-label="Toggle color theme"><span id="themeIcon">☀️</span></button>
+        </div>
+      </nav>
+    </header>
+
+    <main id="main" class="case">
+      <a class="back-link" href="../decks.html">← All work</a>
+      <header>
+        <span class="badge">Technical Case Study · Search Evals · LLM-as-Judge · December 2026</span>
+        <h1>Reverse-Engineering Flipkart Search</h1>
+        <p class="lede">What does "relevant" actually mean when 1,133 real shopper queries meet India's largest e-commerce search engine?</p>
+        <div class="stats">
+          <div><b>1,133</b><span>Shopper queries</span></div>
+          <div><b>2,930</b><span>Result pages, website + app</span></div>
+          <div><b>18,007</b><span>Product pages read</span></div>
+          <div><b>9,791</b><span>Hidden ads uncovered</span></div>
+        </div>
+      </header>
+
+      <section>
+        <h2>Why I did this</h2>
+        <p>Everyone says Flipkart search is "pretty good". I wanted to know what <em>pretty good</em> means in numbers.</p>
+        <p>Most search evals ask one question: <em>is this result relevant?</em> That's the wrong question. A shopper who types <strong>"red nike running shoes for men under 5000"</strong> doesn't want something relevant. They want something that's red, Nike, running, men's <em>and</em> under ₹5,000. Get one of those wrong and the result is useless, no matter how "relevant" it looks.</p>
+        <p>So this isn't a relevance study. It's a <strong>"did search do what the shopper asked"</strong> study.</p>
+      </section>
+
+      <section>
+        <h2>The framework: IRCA+</h2>
+        <p>I started with a simple mental model of how a shopper thinks: <strong>Intent → Requirements → Constraints → Alternatives</strong>. What I want, what I'd like, what I won't accept, what I'll settle for.</p>
+        <p>It broke the moment I tried to label real queries with it. Is "Samsung" a requirement or a constraint? Where does "best" or "cheapest" go? What about things the shopper never says? "kurti" implies women's wear; "phone under 30000" implies new, not refurbished.</p>
+        <p>So I rebuilt it as <strong>IRCA+</strong>:</p>
+        <figure class="diagram">
+          <figcaption>Query: 'best phones under 30000'</figcaption>
+          <div class="solo">
+            <div class="node"><b>Intent</b><small>class · category path · ambiguity</small></div>
+            <div class="arrow" aria-hidden="true">↓</div>
+            <div class="node"><b>Ranking</b><small>best / cheapest / latest</small></div>
+            <div class="arrow" aria-hidden="true">↓</div>
+            <div class="node"><b>Requirements</b><small>soft: makes a result <em>worse</em></small></div>
+            <div class="arrow" aria-hidden="true">↓</div>
+            <div class="node accent"><b>Constraints</b><small>hard: makes a result <em>wrong</em><br>explicit + implicit</small></div>
+            <div class="arrow" aria-hidden="true">↓</div>
+            <div class="node"><b>Feasibility</b><small>can the catalogue satisfy it?</small></div>
+            <div class="arrow" aria-hidden="true">↓</div>
+            <div class="node"><b>Alternatives</b><small>acceptable vs unacceptable substitutes</small></div>
+          </div>
+        </figure>
+        <p>The one rule that made it work:</p>
+        <aside class="callout"><strong>A constraint is anything that makes a result wrong. A requirement is anything that makes it worse.</strong></aside>
+        <p>Constraints can be filtered. Requirements are ranking signals. That turns most labelling arguments into a one-line test.</p>
+        <p>Here's one query fully annotated:</p>
+        <figure class="diagram">
+          <div class="node accent solo"><b>best phones under 30000</b></div>
+          <div class="arrow" aria-hidden="true">↓</div>
+          <div class="cols three">
+            <div class="node"><b>Intent: broad</b><small>Electronics › Mobiles › Smartphones</small></div>
+            <div class="node"><b>Ranking</b><small>'best' = order by value</small></div>
+            <div class="node"><b>Requirement</b><small>camera, performance, battery</small></div>
+            <div class="node"><b>Constraint (explicit)</b><small>price ≤ ₹30,000<br>5% tolerance</small></div>
+            <div class="node"><b>Constraint (implicit)</b><small>condition = new</small></div>
+            <div class="node"><b>Alternatives</b><small>OK: ~₹31,500 if clearly better value<br>Not OK: feature phones, phone cases</small></div>
+          </div>
+        </figure>
+        <p>Every one of the 1,133 queries carries labels like these, across 16 categories (mobiles, beauty, baby, books, fashion, grocery, gifts and more). Each also has variants: typos, Hinglish, Devanagari and casing changes ("30000 ke andar best phone", "<span lang="hi">३० हजार के अंदर बेस्ट फोन</span>").</p>
+      </section>
+
+      <section>
+        <h2>The system</h2>
+        <p>Here's what I actually built. It's not a scraper. It's an eval pipeline.</p>
+        <figure class="diagram">
+          <div class="node solo"><b>Query set</b><small>1,133 IRCA+-labelled queries<br>+ typo / Hinglish / Devanagari variants</small></div>
+          <div class="arrow" aria-hidden="true">↓</div>
+          <div class="cols">
+            <div class="node"><b>Website harness</b><small>headless browser, logged out<br>saves raw HTML for every page</small></div>
+            <div class="node"><b>App harness</b><small>Android emulator + Flipkart app<br>deep-link searches, reads the search responses<br>no login, no tokens stored</small></div>
+          </div>
+          <div class="arrow" aria-hidden="true">↓</div>
+          <div class="node solo"><b>Results</b><small>rank · title · brand · price · ad flag<br>category Flipkart picked · query rewrite</small></div>
+          <div class="arrow" aria-hidden="true">↓</div>
+          <div class="node solo"><b>Product-page fetcher</b><small>18,007 pages: specs, breadcrumb, brand</small></div>
+          <div class="arrow" aria-hidden="true">↓</div>
+          <div class="node solo"><b>Evidence pack</b><small>query labels + result + product page</small></div>
+          <div class="arrow" aria-hidden="true">↓</div>
+          <div class="cols">
+            <div class="node"><b>Rule checks (code)</b><small>price limits, exact model match</small></div>
+            <div class="node accent"><b>LLM judge (Gemini 2.5 Flash)</b><small>intent ✓/✗ · each constraint ✓/✗ + evidence<br>ESCI label</small></div>
+          </div>
+          <div class="arrow" aria-hidden="true">↓</div>
+          <div class="node solo"><b>Metrics</b><small>constraint pass rate · exact@1 · NDCG / MRR<br>ad vs organic · web vs app · variant stability</small></div>
+          <div class="arrow" aria-hidden="true">↓</div>
+          <div class="node solo"><b>Report + findings</b></div>
+        </figure>
+
+        <h3>The judge</h3>
+        <p>Every result gets judged from its <strong>product page</strong>, not its title. Titles lie by omission: the app drops brand names, and "128 GB" says nothing about RAM.</p>
+        <figure class="diagram">
+          <div class="node solo"><b>Harness → Cache</b><small>already judged this exact evidence?</small></div>
+          <div class="arrow" aria-hidden="true">↓</div>
+          <div class="cols">
+            <div>
+              <span class="label">cached</span>
+              <div class="node"><b>Cache → Harness</b><small>reuse (never pay twice)</small></div>
+            </div>
+            <div>
+              <span class="label">new</span>
+              <div class="node"><b>Harness → Gemini</b><small>8 products per call + query labels</small></div>
+              <div class="arrow" aria-hidden="true">↓</div>
+              <div class="node accent"><b>Gemini → Harness</b><small>intent · constraints · ESCI · reason</small></div>
+              <div class="arrow" aria-hidden="true">↓</div>
+              <div class="node"><b>Harness</b><small>code overrides numeric checks (price)</small></div>
+              <div class="arrow" aria-hidden="true">↓</div>
+              <div class="node"><b>Harness → Cache</b><small>save</small></div>
+            </div>
+          </div>
+        </figure>
+        <p>The ESCI labels are Exact, Substitute, Complement and Irrelevant. The judge decides the fuzzy calls ("is this a <em>running</em> shoe?"). Code decides the arithmetic ("is ₹27,999 ≤ ₹30,000?"). LLMs are bad at the second kind.</p>
+
+        <h3>Running it unattended</h3>
+        <p>All of this runs on a free tier with a daily quota, on my laptop, for weeks. So the infrastructure turned out to matter as much as the analysis:</p>
+        <figure class="diagram">
+          <div class="node solo"><b>Laptop reboot</b><small>cron @reboot</small></div>
+          <div class="arrow" aria-hidden="true">↓</div>
+          <div class="node accent solo"><b>Supervisor</b></div>
+          <div class="arrow" aria-hidden="true">↓</div>
+          <div class="node solo"><b>Internet up?</b><small>no → wait 60s, check again</small></div>
+          <div class="arrow">↓ yes</div>
+          <div class="node solo"><b>Run a pass</b></div>
+          <div class="arrow" aria-hidden="true">↓</div>
+          <div class="cols four">
+            <div><span class="label">daily quota hit</span><div class="node">sleep until the 1:35 pm IST reset</div></div>
+            <div><span class="label">silent 20 min</span><div class="node">kill hung request</div></div>
+            <div><span class="label">error</span><div class="node">back off 10 min → 1 h</div></div>
+            <div><span class="label">done</span><div class="node accent">rebuild reports ✓</div></div>
+          </div>
+          <div class="arrow">↺ quota, hung and error all return to "Internet up?"</div>
+        </figure>
+        <p>Every one of those boxes exists because something broke: an 11-hour hung request, a laptop crash, a corrupted results file that stalled the pipeline for 16 days.</p>
+      </section>
+
+      <section>
+        <h2>What I found</h2>
+
+        <h3>1. Search understands what you want, not which one</h3>
+        <div class="table"><table>
+          <thead><tr><th scope="col">Top 10 results (website)</th><th scope="col">Share</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Right kind of product</th><td class="num">97%</td></tr>
+            <tr><th scope="row">Meets every constraint</th><td class="num">82%</td></tr>
+            <tr><th scope="row">Exact match</th><td class="num">67%</td></tr>
+            <tr><th scope="row">#1 result breaks a constraint</th><td class="num">20%</td></tr>
+          </tbody>
+        </table></div>
+        <p>Flipkart almost always lands in the right aisle. It then picks the wrong product a third of the time.</p>
+        <p>And it gets worse the more specific you are:</p>
+        <figure class="diagram">
+          <figcaption>Exact match by query type</figcaption>
+          <div class="steps">
+            <div class="node">Broad<small>'running shoes'</small><b>80%</b></div>
+            <div class="node">Specific<b>71%</b></div>
+            <div class="node">Use case<small>'phone for parents'</small><b>61%</b></div>
+            <div class="node">Brand / model<b>47%</b></div>
+            <div class="node">'X vs Y'<small>only 4 queries</small><b>35%</b></div>
+          </div>
+        </figure>
+        <p>The shopper who knows exactly what they want gets the worst experience. That's backwards.</p>
+
+        <h3>2. Ranking rewards fit, until ads flatten it</h3>
+        <div class="table"><table>
+          <thead><tr><th scope="col">Rank (exact match)</th><th scope="col">All results</th><th scope="col">Ads</th><th scope="col">Organic</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">#1</th><td>67%</td><td>64%</td><td><strong>75%</strong></td></tr>
+            <tr><th scope="row">2–3</th><td>69%</td><td>63%</td><td><strong>73%</strong></td></tr>
+            <tr><th scope="row">4–6</th><td>66%</td><td>58%</td><td><strong>68%</strong></td></tr>
+            <tr><th scope="row">7–10</th><td>68%</td><td>68%</td><td><strong>68%</strong></td></tr>
+          </tbody>
+        </table></div>
+        <p>Look at all results together and ranking seems flat: an exact match is as likely at #7 as at #1.</p>
+        <p>Split out the ads and it changes. Organic results do get better towards the top. For the same query, the first organic result is 7 points more likely to be exact than the organic results below it. The ranker is doing its job, modestly. Ads in the top slots cancel it out.</p>
+
+        <h3>3. The hidden ads</h3>
+        <p>This is the finding I nearly missed.</p>
+        <p>My website scraper reported <strong>zero ads</strong> for logged-out users. I believed it for a month. Then I searched a few queries myself in a private window, and every wrong result I'd flagged was an ad.</p>
+        <p>It turns out Flipkart's "Sponsored" label on the website isn't text. It's <strong>drawn as a vector image</strong>. And the ad's own link is tagged <em>organic</em>. My parser read text, so it couldn't see the label. Neither can a screen reader. And at a glance, neither can a shopper.</p>
+        <p>Once I detected the drawn label:</p>
+        <div class="table"><table>
+          <thead><tr><th scope="col">All 1,202 website searches (variants excluded)</th><th scope="col">Share</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Result pages with ads</th><td class="num">65%</td></tr>
+            <tr><th scope="row">#1 is an ad</th><td class="num">59%</td></tr>
+            <tr><th scope="row">Slots 1–2 that are ads</th><td class="num">57%</td></tr>
+          </tbody>
+        </table></div>
+        <div class="table"><table>
+          <thead><tr><th scope="col">The 833 queries judged so far</th><th scope="col">Share</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">#1 is an ad</th><td class="num">76%</td></tr>
+            <tr><th scope="row">#1 breaks a constraint, when it's an ad</th><td class="num">21%</td></tr>
+            <tr><th scope="row">#1 breaks a constraint, when it's organic</th><td class="num">16%</td></tr>
+            <tr><th scope="row">#1 result (mostly ads): exact</th><td class="num">67%</td></tr>
+            <tr><th scope="row">First organic result: exact</th><td class="num">76%</td></tr>
+          </tbody>
+        </table></div>
+        <p>Ads aren't junk. Overall they're 62% exact against 69% for organic results. The problem is where they sit. They take the top slots and push down a better organic result.</p>
+
+        <h3>4. Brand searches get taken by rivals</h3>
+        <div class="table"><table>
+          <tbody>
+            <tr><th scope="row">Brand searches with a rival brand's ad at #1</th><td class="num">36%</td></tr>
+            <tr><th scope="row">Ads on brand searches that are for a rival</th><td class="num">75%</td></tr>
+          </tbody>
+        </table></div>
+        <p>"philips trimmer" → Winston. "mac lipstick" → Maybelline. "cerave moisturising cream" → Neutriderm. "ps5 slim" → a no-name "4K game stick".</p>
+        <p>If you're a brand, the demand you built gets resold to your competitor at the top of your own search. That's not a relevance problem. It's a trust problem, for both the shopper and the seller.</p>
+
+        <h3>5. Search isn't one product</h3>
+        <ul>
+          <li><strong>Website vs app:</strong> they show the same #1 only 9% of the time, and their top 10s overlap 39%. The app is heavier on ads: 55% of its top 10, and its #1 is an ad 92% of the time.</li>
+          <li><strong>Logged in vs logged out:</strong> my logged-in results looked fine. Logged out, I got a birthday-balloon kit for "karwa chauth gift for wife". New users get the worst version of search.</li>
+          <li><strong>Over time:</strong> I re-ran 8 queries a month later and 3 of them had completely different top 10s.</li>
+          <li><strong>Spelling:</strong> a typo keeps the same #1 only 22% of the time on the app and 45% on the website. Flipkart also rewrites queries quietly: "shoelaces" becomes "shoe laces", and "phone for my parents" is cut down to "phone for my".</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>What I'd ship if I were the PM</h2>
+        <ol>
+          <li><strong>A relevance floor for ads.</strong> No sponsored result that breaks a hard constraint of the query.</li>
+          <li><strong>Brand-first on brand searches.</strong> The brand's own listing comes before rival ads.</li>
+          <li><strong>Blend ads by relevance</strong>, not by fixed slots 1–2.</li>
+          <li><strong>A text "Sponsored" label.</strong> It's accessible, and it's honest.</li>
+          <li><strong>Track constraint pass rate at #1</strong> as a north-star search metric, next to click-through rate.</li>
+        </ol>
+      </section>
+
+      <section>
+        <h2>What went wrong (and what it taught me)</h2>
+        <div class="table"><table>
+          <thead><tr><th scope="col">What broke</th><th scope="col">How I caught it</th><th scope="col">Lesson</th></tr></thead>
+          <tbody>
+            <tr><td>The app's titles dropped brand names, so results were wrongly marked "wrong brand"</td><td>The numbers looked too bad to be true</td><td>Judge from the product page, never the title</td></tr>
+            <tr><td>A crash corrupted the judge's results file, and nothing was judged for 16 days</td><td>I checked the logs manually</td><td>Unattended doesn't mean unmonitored</td></tr>
+            <tr><td>"Sponsored" was an image, so I recorded zero ads for a month</td><td>I searched it myself in a private window</td><td>Always check automated output against what a person actually sees</td></tr>
+          </tbody>
+        </table></div>
+        <p>The last one is the one I'll remember. A month of pipeline, 18,000 product pages, an LLM judge, and the biggest finding came from opening a private window and looking.</p>
+      </section>
+
+      <section>
+        <h2>Limitations</h2>
+        <ul>
+          <li><strong>Logged out, one location, December 2026.</strong> This is the new-user experience, not everyone's.</li>
+          <li><strong>An LLM judge</strong>, spot-checked by hand but not fully validated by people.</li>
+          <li><strong>Partial coverage:</strong> judging is about 73% done (833 of 1,133 queries), and NDCG/MRR ranking scores come once it's complete. The judged queries lean towards ad-heavy categories: #1 is an ad for 76% of them, against 23% of the rest, which are mostly home, appliances and toys.</li>
+          <li><strong>Ads are detected by the drawn label</strong>, confirmed by hand checks.</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>What's next</h2>
+        <ul>
+          <li><strong>The same eval on Amazon.in.</strong> The harness is platform-agnostic.</li>
+          <li><strong>Autosuggest:</strong> does it steer shoppers toward ads?</li>
+          <li><strong>Constraint flexibility:</strong> when nothing matches exactly, how far does search bend, and in which direction?</li>
+        </ul>
+      </section>
+
+      <aside class="callout closing">“Search doesn't fail by showing you the wrong category. It fails by showing you the right category, with someone else's product on top.”</aside>
+      <p class="stack"><strong>Stack:</strong> Python · Playwright · Android emulator · Gemini 2.5 Flash · pandas · systemd/cron supervisors</p>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-bottom"><span>© 2026 Pranav Bhadane · Pune, Maharashtra</span><span>ship to learn. strong opinions, weakly held.</span></div>
+    </footer>
+  </div>
+  <script>
+    const t=document.getElementById('themeToggle'),i=document.getElementById('themeIcon'),h=document.documentElement;
+    i.textContent=h.getAttribute('data-theme')==='dark'?'☀️':'🌙';
+    t.addEventListener('click',()=>{const n=h.getAttribute('data-theme')==='dark'?'light':'dark';h.setAttribute('data-theme',n);localStorage.setItem('theme',n);i.textContent=n==='dark'?'☀️':'🌙'});
+  </script>
+</body>
+</html>
